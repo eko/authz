@@ -29,25 +29,31 @@ func ParseIPv4[S byteSeq](s S) (netip.Addr, bool) {
 		if i >= n {
 			return netip.Addr{}, false
 		}
-		c := s[i] - '0'
-		if c > 9 {
+		// One to three digits, each read where it stands: a second digit after a zero is a
+		// leading zero, which netip rejects, and only a third can pass 255.
+		first := s[i] - '0'
+		if first > 9 {
 			return netip.Addr{}, false
 		}
-		v := uint32(c)
+		v := uint32(first)
 		i++
-		digits := 1
-		for i < n && digits < 3 {
-			c = s[i] - '0'
-			if c > 9 {
-				break
+		if i < n {
+			if second := s[i] - '0'; second <= 9 {
+				if first == 0 {
+					return netip.Addr{}, false
+				}
+				v = v*10 + uint32(second)
+				i++
+				if i < n {
+					if third := s[i] - '0'; third <= 9 {
+						v = v*10 + uint32(third)
+						i++
+						if v > 255 {
+							return netip.Addr{}, false
+						}
+					}
+				}
 			}
-			v = v*10 + uint32(c)
-			i++
-			digits++
-		}
-		// Reject values above 255 and, like netip, leading zeros.
-		if v > 255 || (digits > 1 && s[i-digits] == '0') {
-			return netip.Addr{}, false
 		}
 		b[oct] = byte(v)
 	}
