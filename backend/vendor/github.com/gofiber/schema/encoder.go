@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	utils "github.com/gofiber/utils/v2"
 )
@@ -102,6 +103,8 @@ func NewEncoder() *Encoder {
 // Encode encodes a struct into map[string][]string.
 //
 // Intended for use with url.Values.
+//
+// A pointer cycle ends Encode with an error, with dst partly filled.
 func (e *Encoder) Encode(src any, dst map[string][]string) (err error) {
 	if dst == nil {
 		return errNilDst
@@ -121,7 +124,8 @@ func (e *Encoder) Encode(src any, dst map[string][]string) (err error) {
 
 	v := reflect.ValueOf(src)
 
-	return e.encode(v, dst)
+	var st encodeState
+	return e.encode(v, dst, &st)
 }
 
 // RegisterEncoder registers a converter for encoding a custom type.
@@ -319,7 +323,46 @@ func isZero(v reflect.Value) bool {
 	return v.IsZero()
 }
 
-func (e *Encoder) encode(v reflect.Value, dst map[string][]string) error {
+// cycleError ends Encode by a panic, so the loop over fields does not collect it and go on.
+type cycleError struct {
+	via reflect.Type // the type of the pointer
+}
+
+func (e *cycleError) Error() string {
+	return "schema: encountered a cycle via " + e.via.String()
+}
+
+// startDetectingCyclesAfter is how many struct pointers deep encode goes
+// before it looks for a cycle, as in encoding/json.
+const startDetectingCyclesAfter = 1000
+
+// encodeState tracks the struct pointers encode is inside of.
+type encodeState struct {
+	seen  map[seenPtr]struct{}
+	depth int
+}
+
+// seenPtr tells a struct from its first field, which share an address.
+type seenPtr struct {
+	p unsafe.Pointer
+	t reflect.Type
+}
+
+// enter records ptr, a struct pointer followed past the depth where cycles are
+// looked for, and returns the key to delete on leaving it.
+func (st *encodeState) enter(ptr reflect.Value) seenPtr {
+	key := seenPtr{ptr.UnsafePointer(), ptr.Type()}
+	if _, ok := st.seen[key]; ok {
+		panic(&cycleError{via: ptr.Type()})
+	}
+	if st.seen == nil {
+		st.seen = map[seenPtr]struct{}{}
+	}
+	st.seen[key] = struct{}{}
+	return key
+}
+
+func (e *Encoder) encode(v reflect.Value, dst map[string][]string, st *encodeState) error {
 	if v.Kind() == reflect.Pointer {
 		v = v.Elem()
 	}
@@ -370,7 +413,15 @@ func (e *Encoder) encode(v reflect.Value, dst map[string][]string) error {
 
 		// Encode struct pointer types if the field is a valid pointer and a struct.
 		if f.recurseStructPtr && !fieldValue.IsNil() {
-			if err := e.encode(fieldValue.Elem(), dst); err != nil {
+			var entered seenPtr // the field can change while encode is below it
+			if st.depth++; st.depth > startDetectingCyclesAfter {
+				entered = st.enter(fieldValue)
+			}
+			err := e.encode(fieldValue.Elem(), dst, st)
+			if st.depth--; st.depth >= startDetectingCyclesAfter {
+				delete(st.seen, entered)
+			}
+			if err != nil {
 				errs = setError(errs, fieldValue.Elem().Type().String(), err)
 			}
 			continue
@@ -395,7 +446,7 @@ func (e *Encoder) encode(v reflect.Value, dst map[string][]string) error {
 		}
 
 		if f.isStruct {
-			if err := e.encode(fieldValue, dst); err != nil {
+			if err := e.encode(fieldValue, dst, st); err != nil {
 				errs = setError(errs, fieldValue.Type().String(), err)
 			}
 			continue

@@ -35,9 +35,11 @@ type source struct {
 // gathering them. It reports whether src has the key.
 func (src *source) lookup(key string) ([]string, bool) {
 	if src.pairs != nil {
-		if i := src.pairs.find(key); i >= 0 {
+		if i := src.pairs.find(key); i >= src.pairs.files {
 			l := src.pairs.last[i]
 			return src.pairs.values[l : l+1 : l+1], true
+		} else if i >= 0 {
+			return fileKeyValues, true
 		}
 		return nil, false
 	}
@@ -83,6 +85,9 @@ type pairIndex struct {
 	// every other pair
 	last []int32
 	mask uint64
+	// files is how many pairs, from the first, are the keys of multipart files,
+	// whose values are fileKeyValues; see withFileKeys
+	files int
 }
 
 // pairSeed seeds the hash of pairIndex. A hash an attacker could predict,

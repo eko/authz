@@ -12,6 +12,7 @@ import (
 	"math/bits"
 	"mime/multipart"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,6 +39,9 @@ var errAllocLimit = errors.New("schema: keys allocate past the per-call limit")
 // decode view. Nothing writes through a source map's values and the map it
 // goes into is this package's own copy, so one slice serves every file key.
 var fileKeyValues = []string{""}
+
+// noKeys is the source below a field no key reaches.
+var noKeys source
 
 // NewDecoder returns a new Decoder.
 func NewDecoder() *Decoder {
@@ -84,6 +88,24 @@ func (d *Decoder) ZeroEmpty(z bool) {
 // To preserve backwards compatibility, the default value is false.
 func (d *Decoder) IgnoreUnknownKeys(i bool) {
 	d.ignoreUnknownKeys = i
+}
+
+// ExactNames controls how strictly a key has to name a field.
+// If e is true, a field with a name in its tag matches only that name as
+// written, a promoted field only its own name and not through the name of the
+// struct it is embedded in, and a slice index only in plain digits ("items.0",
+// not "items.00"). A field without a name in its tag still matches its Go name
+// in any case. A key in another spelling names no field: it is an unknown
+// key and fills no required field. A field shadows an embedded struct of its
+// name, so a key through that name reaches the field's fields only.
+//
+// The default value is false: keys match case-insensitively, and promoted
+// fields also through the embedded struct's name.
+func (d *Decoder) ExactNames(e bool) {
+	d.cache.l.Lock()
+	d.cache.exact = e
+	d.cache.reset()
+	d.cache.l.Unlock()
 }
 
 // MaxSize limits the size of slices for URL nested arrays or object arrays.
@@ -137,8 +159,7 @@ func (d *Decoder) Decode(dst any, src map[string][]string, files ...map[string][
 		src = merged
 	}
 
-	s := source{m: src}
-	return d.decodeSource(dst, &s, multipartFiles)
+	return d.decodeSource(dst, src, nil, multipartFiles)
 }
 
 // DecodeValues decodes key/value pairs to a struct as Decode decodes the map
@@ -151,18 +172,29 @@ func (d *Decoder) Decode(dst any, src map[string][]string, files ...map[string][
 // do, the keys decode in the order of their first pairs, so the key given
 // first the latest wins; Decode lets whichever its map yields last win.
 //
+// Files decode in the same pass, as Decode decodes them. A map has no order,
+// so the files' keys decode first and in sorted order: of the keys that name
+// one file field the last in that order wins, also over an earlier key's files
+// in a slice field, and a file's key replaces the values a pair gives it, as
+// in Decode.
+//
 // The first parameter must be a pointer to a struct, and keys and values must
 // be the same length. The slices are only read, and only during the call.
-func (d *Decoder) DecodeValues(dst any, keys, values []string) error {
+func (d *Decoder) DecodeValues(dst any, keys, values []string, files ...map[string][]*multipart.FileHeader) error {
 	if len(keys) != len(values) {
 		return errValuesLength
+	}
+	var fileMap map[string][]*multipart.FileHeader
+	if len(files) > 0 && len(files[0]) > 0 {
+		fileMap = files[0]
+		keys, values = withFileKeys(fileMap, keys, values)
 	}
 	// The index is set up field by field where it lies. Go puts a literal for
 	// a variable whose address is taken, or a call's result, together
 	// elsewhere and copies it over, and the copy reads back in wide loads the
 	// words just stored in narrow ones, which stalls each load.
 	var p pairIndex
-	p.keys, p.values = keys, values
+	p.keys, p.values, p.files = keys, values, len(fileMap)
 	if n := len(keys); n <= maxScanPairs {
 		var next, last [maxScanPairs]int32
 		p.next, p.last = next[:n], last[:n]
@@ -174,13 +206,27 @@ func (d *Decoder) DecodeValues(dst any, keys, values []string) error {
 		p.table, p.next, p.last = make([]int32, indexSize(n)), make([]int32, n), make([]int32, n)
 	}
 	p.index()
-	s := source{pairs: &p}
-	return d.decodeSource(dst, &s, nil)
+	return d.decodeSource(dst, nil, &p, fileMap)
 }
 
-// decodeSource decodes src into dst, the pointer to a struct Decode and
-// DecodeValues were given, with the files Decode was.
-func (d *Decoder) decodeSource(dst any, src *source, multipartFiles map[string][]*multipart.FileHeader) (err error) {
+// withFileKeys returns the pairs DecodeValues decodes with files: the files'
+// keys, sorted, then the pairs whose key no file has.
+func withFileKeys(files map[string][]*multipart.FileHeader, keys, values []string) ([]string, []string) {
+	allKeys := slices.AppendSeq(make([]string, 0, len(files)+len(keys)), maps.Keys(files))
+	slices.Sort(allKeys)
+	allValues := make([]string, len(allKeys), cap(allKeys))
+	for i, key := range keys {
+		if _, ok := files[key]; !ok {
+			allKeys, allValues = append(allKeys, key), append(allValues, values[i])
+		}
+	}
+	return allKeys, allValues
+}
+
+// decodeSource decodes the map Decode was given, or the pairs DecodeValues was,
+// into dst, with the files. They come apart so that copying the map's entries
+// cannot take the pairs' index, held on DecodeValues' stack, to the heap.
+func (d *Decoder) decodeSource(dst any, m map[string][]string, pairs *pairIndex, multipartFiles map[string][]*multipart.FileHeader) (err error) {
 	v := reflect.ValueOf(dst)
 	if v.Kind() != reflect.Pointer || v.Elem().Kind() != reflect.Struct {
 		return errNotPointerToStruct
@@ -202,6 +248,8 @@ func (d *Decoder) decodeSource(dst any, src *source, multipartFiles map[string][
 	v = v.Elem()
 	t := v.Type()
 	rootInfo := d.cache.get(t)
+	var errs MultiError
+	src := &source{m: m, pairs: pairs}
 	// Required-key bookkeeping rides along with the loop below so src is
 	// walked once: the direct lookups settle almost every group here, and
 	// the rest are answered by the nested keys the loop visits anyway.
@@ -227,13 +275,15 @@ func (d *Decoder) decodeSource(dst any, src *source, multipartFiles map[string][
 	// The state decodeKey carries from key to key is kept in variables of
 	// its own rather than a struct: the compiler would let the stack values
 	// above escape along with the errors a struct holding both returns.
-	var errs MultiError
 	if p := src.pairs; p != nil {
+		for _, path := range p.keys[:p.files] {
+			errs, pending = d.decodeKey(v, rootInfo, multipartFiles, &grow, satisfied, decided, path, fileKeyValues, errs, pending)
+		}
 		// A key whose pairs are not adjacent gathers its values here.
 		var scratch [8]string
-		for i, path := range p.keys {
+		for i := p.files; i < len(p.keys); i++ {
 			if p.first(i) {
-				errs, pending = d.decodeKey(v, rootInfo, multipartFiles, &grow, satisfied, decided, path, p.group(i, scratch[:0]), errs, pending)
+				errs, pending = d.decodeKey(v, rootInfo, multipartFiles, &grow, satisfied, decided, p.keys[i], p.group(i, scratch[:0]), errs, pending)
 			}
 		}
 	} else {
@@ -249,7 +299,10 @@ func (d *Decoder) decodeSource(dst any, src *source, multipartFiles map[string][
 		}
 	}
 	if rootInfo.needsDefaultsWalk {
-		errs = mergeErrors(errs, d.setDefaults(t, v, src, "", "", 0))
+		// The walk starts in the destination, which a pointer can lead back to.
+		w := defaultsWalk{root: rootInfo, n: 1}
+		w.walked[0] = structAt(reflect.ValueOf(dst).UnsafePointer(), t)
+		errs = mergeErrors(errs, d.setDefaults(rootInfo, v, &w, src, "", "", 0))
 	}
 	errs = mergeErrors(errs, missingRequired(rootInfo.requiredGroups, satisfied, pending))
 	if len(errs) > 0 {
@@ -265,11 +318,15 @@ func (d *Decoder) decodeKey(
 	v reflect.Value, rootInfo *structInfo, files map[string][]*multipart.FileHeader, grow *growTracker,
 	satisfied, decided []uint64, path string, values []string, errs MultiError, pending int,
 ) (MultiError, int) {
-	if parts, err := d.cache.parsePathInfo(path, rootInfo); err == nil {
+	parts, err := d.cache.parsePathInfo(path, rootInfo)
+	if err == nil && rootInfo.exact && d.cache.spelledOther(path, parts, rootInfo) {
+		err = errInvalidPath // a spelling ExactNames refuses names no field
+	}
+	if err == nil {
 		// Only an empty value can zero a required field, and only a key
 		// after one did can provide it again.
 		if decided != nil && (len(values) == 0 || values[len(values)-1] == "" || anyBit(decided)) {
-			pending = markAssigned(rootInfo, path, values, satisfied, decided, pending)
+			pending = markAssigned(d.cache, rootInfo, path, values, satisfied, decided, pending)
 		}
 		if pending > 0 {
 			if i := strings.IndexByte(path, '.'); i >= 0 && len(values) > 0 {
@@ -346,28 +403,197 @@ func (f *fieldInfo) resolveDefault() {
 	}
 }
 
-// setDefaults runs the planned walk of t, reached under prefix, the shortest
-// path, and under long, the fully spelled one, depth levels below the root.
-func (d *Decoder) setDefaults(t reflect.Type, v reflect.Value, src *source, prefix, long string, depth int) MultiError {
-	struc := d.cache.get(t)
-	// Skip the walk entirely when it can have no effect (no default tags and
-	// no anonymous embedded pointers to allocate anywhere in the tree) — the
-	// overwhelmingly common case.
-	if !struc.needsDefaultsWalk {
-		return nil
-	}
+// defaultsWalk is the state of one setDefaults walk: the structs walked so
+// far. A destination the caller filled can hold a struct in several places,
+// under two pointers, or under a pointer and by value in another struct, and
+// can hold a pointer back to a struct the walk is inside. Each struct is
+// walked once, by the walk that reaches it first. A second walk would look
+// for the keys of its fields under another prefix and miss them, so that a
+// zero they set takes its default, and around a cycle it would recurse until
+// the stack ran out, a fatal error no recover catches.
+//
+// A struct is reached through a pointer the walk follows, or by the walk of
+// the struct that holds it, by value or behind an embedded pointer: when that
+// walk starts, so that no pointer followed from there takes it first.
+//
+// The source whose keys the walk checks is not part of it. The structs
+// recorded go to the heap when there are many, and what is kept beside them
+// is then taken to go there as well, which would move the source off the
+// stack Decode keeps it on.
+type defaultsWalk struct {
+	// root describes the destination, for pointed.
+	root *structInfo
+	// tracking is set once a struct can be reached a second time: from the
+	// first pointer the walk follows, or from the start for a plan in which
+	// two structs can be one (see defaultsPlan.aliases). Until then nothing
+	// but the destination is recorded, which is what nearly every walk does.
+	tracking bool
+	// pointed holds the types of the structs a pointer can lead to, once
+	// the walk has asked for them; see cache.pointedTypes.
+	pointed *pointedSet
+	// walked holds the first structs walked, and all of them move to more
+	// when there are more than fit. Every set pointer to a struct with
+	// something to default takes a place, so there is room for those of a
+	// wide destination.
+	walked [16]walkedStruct
+	n      int
+	more   walkedSet
+}
 
+// walkedStruct is a struct by address and type: a struct and its first field
+// share an address. Structs of size zero can share one too, but hold nothing
+// a default can be set in. The address stays a pointer, which the runtime
+// keeps right should the struct lie on a stack that moves; the type is kept
+// as typeAddr gives it, in one word, as type descriptors stay where they are.
+type walkedStruct struct {
+	p unsafe.Pointer
+	t uintptr
+}
+
+// structAt returns the walkedStruct of the struct of type t at p.
+func structAt(p unsafe.Pointer, t reflect.Type) walkedStruct {
+	return walkedStruct{p: p, t: typeAddr(t)}
+}
+
+// walkedSet is a set of structs for a walk that has many: a destination that
+// another decoder filled can be thousands of structs deep, and each is one
+// insertion. The slots are probed from the one the address hashes to, and the
+// set doubles when three quarters of them are taken.
+type walkedSet struct {
+	slots []walkedStruct // a power of two long; the zero value is a free slot
+	n     int
+}
+
+// add puts s in the set and reports whether it was not in it.
+func (set *walkedSet) add(s walkedStruct) bool {
+	if 4*(set.n+1) > 3*len(set.slots) {
+		old := set.slots
+		set.slots, set.n = make([]walkedStruct, max(2*len(old), 64)), 0
+		for _, moved := range old {
+			if moved != (walkedStruct{}) {
+				set.put(moved)
+			}
+		}
+	}
+	return set.put(s)
+}
+
+// put is add for a set with a free slot.
+func (set *walkedSet) put(s walkedStruct) bool {
+	mask := len(set.slots) - 1
+	// Structs lie words apart, so the low bits of an address say little
+	// about it; the product spreads them over the high ones.
+	for i := int(uint64(uintptr(s.p))*0x9E3779B97F4A7C15>>32) & mask; ; i = (i + 1) & mask {
+		switch set.slots[i] {
+		case s:
+			return false
+		case walkedStruct{}:
+			set.slots[i] = s
+			set.n++
+			return true
+		}
+	}
+}
+
+// enter marks s walked, and reports whether it was not.
+func (w *defaultsWalk) enter(s walkedStruct) bool {
+	if w.more.slots != nil {
+		return w.more.add(s)
+	}
+	if slices.Contains(w.walked[:w.n], s) {
+		return false
+	}
+	if w.n < len(w.walked) {
+		w.walked[w.n] = s
+		w.n++
+		return true
+	}
+	for _, moved := range w.walked {
+		w.more.add(moved)
+	}
+	return w.more.add(s)
+}
+
+// claims reports whether the plan holds a struct that the walk has to claim:
+// one of a type that a pointer leads to somewhere in the destination. No
+// other walk can have reached a struct of another type, or will, and that is
+// most of them.
+func (w *defaultsWalk) claims(c *cache, plan *defaultsPlan) bool {
+	if w.pointed == nil {
+		w.pointed = c.pointedTypes(w.root)
+	}
+	return plan.types&w.pointed.bits != 0
+}
+
+// claim marks the structs the plan reaches in v without a pointer step as
+// walked. It returns the ones that were walked already as a set of bits, bit
+// i&63 of word i>>6 for plan.structs[i], or nil when there is none: their
+// steps are left to the walk that reached them first, and so are the steps of
+// the structs they hold, which that walk reached with them.
+func (w *defaultsWalk) claim(plan *defaultsPlan, v reflect.Value) []uint64 {
+	var taken []uint64
+	for i := range plan.structs {
+		s := &plan.structs[i]
+		if s.parent < 0 || taken == nil || taken[s.parent>>6]&(1<<(s.parent&63)) == 0 {
+			if !slices.Contains(w.pointed.types, s.typ) {
+				continue
+			}
+			held, _ := walkIndexChain(v, s.index, nil)
+			if !held.IsValid() || s.ptr && held.IsNil() {
+				// Behind a nil pointer that cannot be set, where no step
+				// finds anything either.
+				continue
+			}
+			p := held
+			if !s.ptr {
+				p = held.Addr()
+			}
+			if w.enter(walkedStruct{p: p.UnsafePointer(), t: s.typ}) {
+				continue
+			}
+		}
+		if taken == nil {
+			taken = make([]uint64, (len(plan.structs)+63)>>6)
+		}
+		taken[i>>6] |= 1 << (i & 63)
+	}
+	return taken
+}
+
+// setDefaults runs the planned walk of v, the struct struc describes, reached
+// under prefix, the shortest path, and under long, the fully spelled one,
+// depth levels below the destination, with the keys of src. The caller has
+// found that the walk can have an effect: it is skipped entirely where
+// struc.needsDefaultsWalk is unset (no default tags and no anonymous embedded
+// pointers to allocate anywhere in the tree), the overwhelmingly common case.
+func (d *Decoder) setDefaults(struc *structInfo, v reflect.Value, w *defaultsWalk, src *source, prefix, long string, depth int) MultiError {
 	var errs MultiError
+	plan := &struc.defaults
 
 	// Allocate nil anonymous embedded pointer fields so their promoted
-	// fields stay reachable.
-	for _, chain := range struc.defaults.allocs {
-		if field, _ := walkIndexChain(v, chain, nil); field.IsValid() && field.IsNil() {
+	// fields stay reachable. One that cannot be set, as in a struct held by
+	// an unexported named field, stays nil: Set would panic.
+	for _, chain := range plan.allocs {
+		if field, _ := walkIndexChain(v, chain, nil); field.IsValid() && field.IsNil() && field.CanSet() {
 			field.Set(reflect.New(field.Type().Elem()))
 		}
 	}
 
-	for _, s := range struc.defaults.steps {
+	// The structs of the plan that another walk reached first. A plan that
+	// holds no struct has none, which is asked here to spare most walks a
+	// call.
+	var taken []uint64
+	if plan.types != 0 && (w.tracking || plan.aliases) {
+		if w.tracking = true; w.claims(d.cache, plan) {
+			taken = w.claim(plan, v)
+		}
+	}
+
+	for i := range plan.steps {
+		s := &plan.steps[i]
+		if taken != nil && s.in >= 0 && taken[s.in>>6]&(1<<(s.in&63)) != 0 {
+			continue
+		}
 		f := s.field
 		vCurrent, _ := walkIndexChain(v, s.index, nil) // nothing to refuse without a tracker
 		if !vCurrent.IsValid() {
@@ -377,19 +603,40 @@ func (d *Decoder) setDefaults(t reflect.Type, v reflect.Value, src *source, pref
 
 		def := f.def
 		if def == nil {
-			if !vCurrent.IsNil() {
+			if vCurrent.IsNil() {
+				continue
+			}
+			// A struct the walk can do nothing in is neither walked nor
+			// recorded: only a struct that is walked can be walked twice.
+			elem := f.typ.Elem()
+			next := d.cache.get(elem)
+			if !next.needsDefaultsWalk {
+				continue
+			}
+			if !w.tracking {
+				// The first pointer followed: what this walk holds is its
+				// own from here on. A walk that starts later claims what it
+				// holds as it starts.
+				if w.tracking = true; plan.types != 0 && w.claims(d.cache, plan) {
+					taken = w.claim(plan, v)
+				}
+			}
+			if w.enter(structAt(vCurrent.UnsafePointer(), elem)) {
 				// Mixed spellings would multiply per level, and recursive types nest without limit.
-				np, nl := prefix, long
+				np, nl, nsrc := prefix, long, src
 				// No key names more than maxPathDepth fields, so a deeper prefix could never match; a
 				// destination filled by another decoder can be far deeper, and each prefix would stay live.
-				if depth < maxPathDepth {
+				switch {
+				case len(s.keys) == 0:
+					nsrc = &noKeys // ExactNames reaches the field by no key
+				case depth < maxPathDepth:
 					np = prefix + s.keys[0]
 					nl = np
 					if long != prefix || len(s.keys) > 1 {
 						nl = long + s.keys[len(s.keys)-1]
 					}
 				}
-				errs = mergeErrors(errs, d.setDefaults(f.typ.Elem(), vCurrent.Elem(), src, np, nl, depth+1))
+				errs = mergeErrors(errs, d.setDefaults(next, vCurrent.Elem(), w, nsrc, np, nl, depth+1))
 			}
 			continue
 		}
@@ -401,6 +648,11 @@ func (d *Decoder) setDefaults(t reflect.Type, v reflect.Value, src *source, pref
 			continue
 		}
 		kind := f.typ.Kind()
+		// A field that cannot be set, as an unexported one, or one of a
+		// struct held by an unexported named field, keeps its zero value, as
+		// it does when a key names it: Set would panic. Only the errors of
+		// its default are reported.
+		settable := vCurrent.CanSet()
 		// The default itself was resolved when the metadata was built; see
 		// resolveDefault. Only the per-call parts remain: the errors a kind
 		// that takes no default reports, and a fresh pointer or slice so no
@@ -416,6 +668,9 @@ func (d *Decoder) setDefaults(t reflect.Type, v reflect.Value, src *source, pref
 			if def.err != nil {
 				errs = appendError(errs, "default-"+f.name, def.err)
 			}
+			if !settable {
+				continue
+			}
 			fresh := reflect.MakeSlice(f.typ, def.slice.Len(), def.slice.Cap())
 			reflect.Copy(fresh, def.slice)
 			vCurrent.Set(fresh)
@@ -424,7 +679,7 @@ func (d *Decoder) setDefaults(t reflect.Type, v reflect.Value, src *source, pref
 			if t1.Kind() == reflect.Struct || t1.Kind() == reflect.Slice {
 				errs = appendError(errs, "default-"+f.name, errUnsupportedDefault)
 			}
-			if def.val.IsValid() {
+			if def.val.IsValid() && settable {
 				// *elem is assignable to the field even when the field's
 				// type is itself a named pointer type (type MyIntPtr *MyInt),
 				// where converting a *int directly would panic.
@@ -435,7 +690,7 @@ func (d *Decoder) setDefaults(t reflect.Type, v reflect.Value, src *source, pref
 		default:
 			if getBuiltinConverter(kind) == nil {
 				errs = appendError(errs, "default-"+f.name, errUnsupportedDefault)
-			} else if def.val.IsValid() {
+			} else if def.val.IsValid() && settable {
 				vCurrent.Set(def.val)
 			}
 		}
@@ -556,7 +811,7 @@ func markProvidedByNestedKey(c *cache, parsed bool, info *structInfo, key string
 // zeroes the field, so the last key to reach a field decides whether it is
 // provided, not whether any of them was non-empty; the groups an empty value
 // zeroed are recorded in decided.
-func markAssigned(info *structInfo, key string, val []string, satisfied, decided []uint64, pending int) int {
+func markAssigned(c *cache, info *structInfo, key string, val []string, satisfied, decided []uint64, pending int) int {
 	var buf [maxDirectKeyLen]byte
 	lower := key
 	if len(key) <= maxDirectKeyLen {
@@ -567,8 +822,8 @@ func markAssigned(info *structInfo, key string, val []string, satisfied, decided
 		lower = utilstrings.ToLower(key)
 	}
 	for _, p := range info.foldedRequiredPaths[lower] {
-		if !isFileValue(val) && isMultipartField(p.typ) {
-			continue // a text key assigns nothing to a file field
+		if !isFileValue(val) && isMultipartField(p.typ) || info.exact && !c.keyReaches(info, key, p.path) {
+			continue // a text key assigns nothing to a file field, nor a key to a twin's
 		}
 		word, bit := p.group>>6, uint64(1)<<uint(p.group&63)
 		if isEmpty(p.typ, val) {
@@ -622,7 +877,11 @@ func markProvidedFolded(c *cache, info *structInfo, src *source, satisfied []uin
 			if !p.first(i) {
 				continue
 			}
-			if pending = markProvidedByFoldedKey(c, info, key, p.group(i, scratch[:0]), satisfied, pending); pending == 0 {
+			val := fileKeyValues
+			if i >= p.files {
+				val = p.group(i, scratch[:0])
+			}
+			if pending = markProvidedByFoldedKey(c, info, key, val, satisfied, pending); pending == 0 {
 				break
 			}
 		}
@@ -652,7 +911,10 @@ func markProvidedByFoldedKey(c *cache, info *structInfo, key string, val []strin
 	} else if lower = utilstrings.ToLower(key); lower == key && !info.requiredMixedCase {
 		return pending
 	}
-	pending = markProvided(info.foldedRequiredPaths[lower], val, satisfied, pending)
+	if info.exact && c.otherSpelling(key, info) {
+		return pending // refused, so it provides nothing
+	}
+	pending = markProvidedReached(c, info, key, info.foldedRequiredPaths[lower], val, satisfied, pending)
 	parsed := false
 	for off := 0; pending > 0; {
 		i := strings.IndexByte(lower[off:], '.')
@@ -670,7 +932,21 @@ func markProvidedByFoldedKey(c *cache, info *structInfo, key string, val []strin
 				}
 				parsed = true
 			}
-			pending = markProvided(owners, val, satisfied, pending)
+			pending = markProvidedReached(c, info, key, owners, val, satisfied, pending)
+		}
+	}
+	return pending
+}
+
+// markProvidedReached is markProvided for owners found by folding key; under
+// ExactNames it skips the ones key does not reach (see keyReaches).
+func markProvidedReached(c *cache, info *structInfo, key string, owners []requiredPrefix, val []string, satisfied []uint64, pending int) int {
+	if !info.exact {
+		return markProvided(owners, val, satisfied, pending)
+	}
+	for i := range owners {
+		if c.keyReaches(info, key, owners[i].path) {
+			pending = markProvided(owners[i:i+1], val, satisfied, pending)
 		}
 	}
 	return pending
@@ -738,6 +1014,7 @@ type requiredGroup struct {
 // field type that judges whether the key's value counts as non-empty.
 type requiredPrefix struct {
 	typ   reflect.Type
+	path  string // as written
 	group int
 }
 
@@ -752,8 +1029,7 @@ type fieldWithPrefix struct {
 	searchPathDots []string
 }
 
-func newFieldWithPrefix(f *fieldInfo, prefix string) fieldWithPrefix {
-	paths := f.paths(prefix)
+func newFieldWithPaths(f *fieldInfo, prefix string, paths []string) fieldWithPrefix {
 	dots := make([]string, len(paths))
 	for i, p := range paths {
 		dots[i] = p + "."
@@ -767,6 +1043,15 @@ func newFieldWithPrefix(f *fieldInfo, prefix string) fieldWithPrefix {
 		searchPaths:    paths,
 		searchPathDots: dots,
 	}
+}
+
+// below returns f as the struct that holds f's struct under prefix sees it.
+func (f fieldWithPrefix) below(prefix string) fieldWithPrefix {
+	paths := make([]string, len(f.searchPathDots))
+	for i, dot := range f.searchPathDots {
+		paths[i] = prefix + dot[:len(dot)-1]
+	}
+	return newFieldWithPaths(f.fieldInfo, prefix+f.prefix, paths)
 }
 
 // directlyProvided reports whether any of the group's own paths carries a
@@ -800,7 +1085,7 @@ func isEmpty(t reflect.Type, value []string) bool {
 	return false
 }
 
-// isFileValue reports whether value is the fileKeyValues Decode gives a file's key itself.
+// isFileValue reports whether value is the fileKeyValues a file's key decodes with.
 func isFileValue(value []string) bool {
 	return len(value) > 0 && &value[0] == &fileKeyValues[0]
 }
@@ -879,8 +1164,9 @@ func isMultipartField(typ reflect.Type) bool {
 
 // walkHops follows a path to the target field, dereferencing pointers and
 // allocating the embedded pointers promoted fields need on the way. It
-// returns the zero Value when an unsettable nil embedded pointer blocks the
-// walk, and an error once the call's allocation budget is spent.
+// returns the zero Value when a nil pointer that cannot be set, named or
+// embedded, blocks the walk, and an error once the call's allocation budget
+// is spent.
 func walkHops(v reflect.Value, hops []pathHop, grow *growTracker) (reflect.Value, error) {
 	var err error
 	for _, hop := range hops {
@@ -891,6 +1177,11 @@ func walkHops(v reflect.Value, hops []pathHop, grow *growTracker) (reflect.Value
 		}
 		if v.Kind() == reflect.Pointer {
 			if v.IsNil() {
+				// An unexported struct pointer cannot be allocated: Set would
+				// panic, so what a key names below it is unreachable.
+				if !v.CanSet() {
+					return reflect.Value{}, nil
+				}
 				if err = grow.alloc(v, v.Type().Elem()); err != nil {
 					return v, err
 				}
@@ -901,6 +1192,10 @@ func walkHops(v reflect.Value, hops []pathHop, grow *growTracker) (reflect.Value
 		// Allocate embedded anonymous pointers required for promoted fields.
 		for _, idx := range hop.ensure {
 			if f := v.Field(idx); f.IsNil() {
+				// Below an unexported named pointer the caller set, nothing is settable.
+				if !f.CanSet() {
+					return reflect.Value{}, nil
+				}
 				if err = grow.alloc(f, f.Type().Elem()); err != nil {
 					return v, err
 				}

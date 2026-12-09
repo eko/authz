@@ -65,6 +65,7 @@ type cache struct {
 	// under l), so readers never touch a map that is being written.
 	regconv atomic.Pointer[converterRegistry]
 	tag     string
+	exact   bool // ExactNames, written under l like tag
 	// gen is bumped (under l) before m is cleared on configuration changes;
 	// cached entries are tagged with the generation they were built under
 	// and ignored on mismatch, so any call starting after a reconfiguration
@@ -87,7 +88,19 @@ const typeCacheSlots = 32
 // type descriptor, the data word of the reflect.Type interface, read
 // directly since reflect.ValueOf(t).Pointer() costs several times as much.
 func typeSlot(t reflect.Type) uintptr {
-	return (*[2]uintptr)(unsafe.Pointer(&t))[1] >> 4 & (typeCacheSlots - 1)
+	return typeAddr(t) >> 4 & (typeCacheSlots - 1)
+}
+
+// typeAddr returns the address of t's type descriptor, which is one per type
+// and so tells types apart as t itself does, in one word.
+func typeAddr(t reflect.Type) uintptr {
+	return (*[2]uintptr)(unsafe.Pointer(&t))[1]
+}
+
+// typeBit returns one of 64 bits for the type at addr, for a set of types
+// that is asked which types it may hold before it is searched.
+func typeBit(addr uintptr) uint64 {
+	return 1 << (addr >> 4 & 63)
 }
 
 // cacheEntry tags a structInfo with its type and the configuration
@@ -328,6 +341,50 @@ func (c *cache) parsePathInfo(p string, rootInfo *structInfo) ([]pathPart, error
 	return cached, nil
 }
 
+// otherSpelling reports whether key names a field, but not as ExactNames
+// spells it.
+func (c *cache) otherSpelling(key string, info *structInfo) bool {
+	parts, err := c.parsePathInfo(key, info)
+	return err == nil && c.spelledOther(key, parts, info)
+}
+
+// spelledOther is otherSpelling for a key parsePathInfo resolved to parts.
+func (c *cache) spelledOther(key string, parts []pathPart, info *structInfo) bool {
+	if strings.IndexByte(key, '.') < 0 { // the field parsePathInfo found is the only segment
+		f := parts[len(parts)-1].field
+		return f.promotes() || f.tagged && key != f.alias
+	}
+	return !c.spelledExactly(key, info)
+}
+
+// spelledExactly reports whether p, a path parsePathInfo resolves, names each
+// field as ExactNames wants: by its tag as written, never by the name of an
+// embedded struct, and each index in plain digits.
+func (c *cache) spelledExactly(p string, info *structInfo) bool {
+	for keyStart := 0; ; {
+		keyEnd, segment, _ := nextPathSegment(p, keyStart) //nolint:errcheck // p parsed already
+		f := info.get(segment)
+		if f == nil || f.promotes() || f.tagged && segment != f.alias {
+			return false
+		}
+		if f.mapValue != nil {
+			return true // the rest is a map key, kept as sent
+		}
+		t := indirectType(f.typ)
+		if f.takesIndex() {
+			keyEnd, segment, _ = nextPathSegment(p, keyEnd+1) //nolint:errcheck // p parsed already
+			if c := segment[0]; c == '+' || c == '-' || (c == '0' && len(segment) > 1) {
+				return false
+			}
+			t = indirectType(t.Elem())
+		}
+		if keyEnd == len(p) {
+			return true
+		}
+		keyStart, info = keyEnd+1, c.get(t)
+	}
+}
+
 // maxFastPaths bounds pathCache's copy-on-write map: each publish copies the
 // whole map, so past this many paths further entries spill instead. Real
 // structs stay well inside it.
@@ -532,13 +589,14 @@ func (c *cache) reset() {
 	}
 }
 
-// aliasTag returns the configured tag name under the configuration lock, so
-// metadata builds racing SetAliasTag read a consistent value.
-func (c *cache) aliasTag() string {
+// config returns the configured tag name and ExactNames under the
+// configuration lock, so metadata builds racing a reconfiguration read
+// consistent values.
+func (c *cache) config() (string, bool) {
 	c.l.RLock()
-	tag := c.tag
+	tag, exact := c.tag, c.exact
 	c.l.RUnlock()
-	return tag
+	return tag, exact
 }
 
 // create creates a structInfo with meta-data about a struct.
@@ -546,36 +604,52 @@ func (c *cache) create(t reflect.Type, parentAlias string) *structInfo {
 	// Snapshot the alias tag once so every field of this type is analyzed
 	// under a consistent configuration and we don't churn the config lock
 	// per field.
-	tag := c.aliasTag()
-	info := &structInfo{}
+	tag, exact := c.config()
+	info := &structInfo{typ: t, tag: tag, exact: exact}
+	// The setDefaults walk also allocates nil anonymous embedded pointers,
+	// so it can only be skipped when neither defaults nor such pointers
+	// exist anywhere in the tree. Settled first: what the defaults plan
+	// descends into decides which embedded pointers lead back (see leadsBack).
+	info.needsDefaultsWalk = c.needsDefaultsWalk(t, tag, map[reflect.Type]bool{})
 	var anonymousInfos []*structInfo
 	var anonymousIdx [][]int
 	for i := 0; i < t.NumField(); i++ {
 		structField := t.Field(i)
+		f := c.createField(structField, parentAlias, tag)
+		if f != nil && f.isAnonymous && c.leadsBack(f, t, tag, info.needsDefaultsWalk) {
+			// Expanding it would build t again inside itself, without end.
+			// It is a named struct pointer instead: nothing is promoted
+			// through it, and keys name its fields under its alias.
+			f.isAnonymous = false
+		}
 		// Only exported anonymous pointers can be allocated; unexported ones
-		// are not settable and Set would panic.
-		if structField.Anonymous && structField.Type.Kind() == reflect.Pointer && structField.IsExported() {
+		// are not settable and Set would panic. One leading back to t is not
+		// allocated either, as a named pointer is not: a fresh one would
+		// hold another such pointer for the walk to allocate, and so on.
+		if structField.Anonymous && structField.Type.Kind() == reflect.Pointer && structField.IsExported() && (f == nil || f.isAnonymous) {
 			info.anonymousPtrFields = append(info.anonymousPtrFields, i)
 		}
-		if f := c.createField(structField, parentAlias, tag); f != nil {
+		if f != nil {
 			f.index = structField.Index
 			info.fields = append(info.fields, f)
-			if ft := indirectType(f.typ); ft.Kind() == reflect.Struct && f.isAnonymous && !f.whole {
-				anonymousInfos = append(anonymousInfos, c.create(ft, f.canonicalAlias))
+			if f.promotes() {
+				anonymousInfos = append(anonymousInfos, c.create(indirectType(f.typ), f.canonicalAlias))
 				anonymousIdx = append(anonymousIdx, structField.Index)
 			}
 		}
 	}
 	// The shadow check below reads the struct's own fields from fieldsByName.
 	info.fieldsByName = make(map[string]*fieldInfo, len(info.fields))
-	info.addByName(info.fields)
+	// ExactNames reaches no field through an embedded struct's name, so a field
+	// of that name, also a promoted one, comes first and the struct last.
+	info.addByName(info.fields, exact)
 	own := len(info.fields)
 	for i, a := range anonymousInfos {
 		others := []*structInfo{info}
 		others = append(others, anonymousInfos[:i]...)
 		others = append(others, anonymousInfos[i+1:]...)
 		for _, f := range a.fields {
-			if !containsAlias(others, f.alias) {
+			if !containsAlias(others, f) {
 				// Copy the promoted field so its index chain can be prefixed
 				// with the embedded field's index; the original stays valid
 				// for the embedded type's own structInfo.
@@ -585,7 +659,16 @@ func (c *cache) create(t reflect.Type, parentAlias string) *structInfo {
 			}
 		}
 	}
-	info.addByName(info.fields[own:])
+	info.addByName(info.fields[own:], exact)
+	if exact {
+		info.addByName(info.fields, false)
+		info.foldedByName = make(map[string]*fieldInfo, len(info.fields))
+		for _, f := range info.fields {
+			if _, exists := info.foldedByName[f.aliasLower]; !exists {
+				info.foldedByName[f.aliasLower] = f
+			}
+		}
+	}
 	for _, f := range info.fields {
 		if f.mapValue != nil {
 			// Per field, not per type: a promoted copy's path is its own.
@@ -597,13 +680,12 @@ func (c *cache) create(t reflect.Type, parentAlias string) *structInfo {
 	info.requiredGroups = c.buildRequiredFields(info)
 	buildRequiredIndex(info)
 	info.direct = c.buildDirectPaths(info)
-	info.directIndex = newFoldIndex(info.direct)
-	// The setDefaults walk also allocates nil anonymous embedded pointers,
-	// so it can only be skipped when neither defaults nor such pointers
-	// exist anywhere in the tree.
-	info.needsDefaultsWalk = c.needsDefaultsWalk(t, tag, map[reflect.Type]bool{})
+	// Only the segment walk tells which of two such twins a key reaches.
+	if info.caseTwins = c.hasCaseTwins(info); !info.caseTwins {
+		info.directIndex = newFoldIndex(info.direct)
+	}
 	if info.needsDefaultsWalk && parentAlias == "" { // promotion-only builds never walk
-		info.defaults = c.buildDefaults(info)
+		info.defaults = c.buildDefaults(info, t)
 	}
 	return info
 }
@@ -612,9 +694,10 @@ func (c *cache) create(t reflect.Type, parentAlias string) *structInfo {
 // be spelled or skipped, so they double per level.
 const maxDefaultKeys = 8
 
-// buildDefaults plans every defaulted field with its spellings through embedded
-// structs, so the walk joins prefixes only at named pointers.
-func (c *cache) buildDefaults(info *structInfo) defaultsPlan {
+// buildDefaults plans every defaulted field of t, the struct info describes,
+// with its spellings through embedded structs, so the walk joins prefixes only
+// at named pointers.
+func (c *cache) buildDefaults(info *structInfo, t reflect.Type) defaultsPlan {
 	var p defaultsPlan
 	at := map[string]int{} // index chain -> step, merging the paths to one field
 	add := func(f *fieldInfo, index []int, keys ...string) {
@@ -635,17 +718,21 @@ func (c *cache) buildDefaults(info *structInfo) defaultsPlan {
 		p.allocs = append(p.allocs, []int{idx})
 	}
 	for _, f := range info.fields {
-		if len(f.index) > 1 && info.fieldsByName[f.aliasLower] != f {
+		if len(f.index) > 1 && info.fieldsByName[info.key(f)] != f {
 			continue // shadowed promoted copy, reached through its embedded struct
 		}
+		names := info.names(f)
 		if f.def != nil {
-			add(f, f.index, f.alias)
+			add(f, f.index, names...)
 		}
 		k := f.typ.Kind()
 		structPtr := k == reflect.Pointer && f.typ.Elem().Kind() == reflect.Struct
 		switch {
 		case f.def != nil && !f.isAnonymous: // a defaulted named struct is reported, never descended
 		case k == reflect.Struct || structPtr && f.isAnonymous:
+			// A struct decoded as a whole included: no key names its fields,
+			// so one left zero takes its default, and the embedded pointers
+			// in it are allocated, as in any other struct.
 			child := c.get(indirectType(f.typ)).defaults
 			if len(f.index) == 1 && f.def == nil { // a defaulted embedded struct stays zero, so its error is reported
 				for _, a := range child.allocs {
@@ -653,14 +740,21 @@ func (c *cache) buildDefaults(info *structInfo) defaultsPlan {
 				}
 			}
 			for _, s := range child.steps {
-				keys := make([]string, len(s.keys))
-				for i, sk := range s.keys {
-					keys[i] = f.alias + "." + sk
+				keys := make([]string, 0, len(names)*len(s.keys))
+				for _, name := range names {
+					for _, sk := range s.keys {
+						keys = append(keys, name+"."+sk)
+					}
 				}
 				add(s.field, slices.Concat(f.index, s.index), keys...)
 			}
 		case structPtr:
-			add(f, f.index, f.alias+".") // walked when set, under its keys
+			for _, name := range names {
+				add(f, f.index, name+".") // walked when set, under its keys
+			}
+			if len(names) == 0 {
+				add(f, f.index) // walked under no key
+			}
 		}
 	}
 	for i := range p.steps {
@@ -671,10 +765,56 @@ func (c *cache) buildDefaults(info *structInfo) defaultsPlan {
 			p.steps[i].keys = append(keys[:maxDefaultKeys-1], keys[len(keys)-1])
 		}
 	}
+	p.locateSteps(t)
 	return p
 }
 
-// buildDirectPaths precomputes, keyed by lowercase path, the parsed paths for
+// locateSteps finds the structs the steps lie in from their index chains: all
+// but the last index of a chain lead through structs held by value and
+// through embedded pointers, from the plan's own struct, of type t.
+func (p *defaultsPlan) locateSteps(t reflect.Type) {
+	var types []reflect.Type // of p.structs
+	for i := range p.steps {
+		s := &p.steps[i]
+		s.in = -1
+		holder := t
+		for n := 1; n < len(s.index); n++ {
+			// The steps of a struct mostly follow each other, so it is
+			// mostly the last one found, and few plans hold many.
+			j := len(p.structs) - 1
+			for j >= 0 && !slices.Equal(p.structs[j].index, s.index[:n]) {
+				j--
+			}
+			if j < 0 {
+				held := holder.Field(s.index[n-1]).Type
+				ptr := held.Kind() == reflect.Pointer
+				if ptr {
+					held = held.Elem()
+				}
+				j = len(p.structs)
+				p.structs = append(p.structs, planStruct{index: s.index[:n], typ: typeAddr(held), parent: s.in, ptr: ptr})
+				p.types |= typeBit(typeAddr(held))
+				types = append(types, held)
+			}
+			s.in, holder = j, types[j]
+		}
+	}
+	if len(p.structs) < 2 {
+		return
+	}
+	// Two structs held by value in one struct are apart. One behind a pointer
+	// is wherever the caller pointed it, which can be at another.
+	byPointer := make([]bool, len(p.structs))
+	seen := map[uintptr]bool{} // whether one of the type seen so far is behind a pointer
+	for i, s := range p.structs {
+		byPointer[i] = s.ptr || s.parent >= 0 && byPointer[s.parent]
+		other, ok := seen[s.typ]
+		p.aliases = p.aliases || ok && (other || byPointer[i])
+		seen[s.typ] = other || byPointer[i]
+	}
+}
+
+// buildDirectPaths precomputes, keyed by path (see key), the parsed paths for
 // every key resolvable without runtime state: flat aliases plus dotted chains
 // through non-pointer nested struct fields.
 func (c *cache) buildDirectPaths(info *structInfo) map[string][]pathPart {
@@ -687,7 +827,7 @@ func (c *cache) buildDirectPaths(info *structInfo) map[string][]pathPart {
 			continue
 		}
 		hops := []pathHop{{index: f.index, ensure: info.anonymousPtrFields}}
-		direct[f.aliasLower] = []pathPart{{
+		direct[info.key(f)] = []pathPart{{
 			hops:      hops,
 			field:     f,
 			index:     -1,
@@ -712,7 +852,7 @@ func (c *cache) buildDirectPaths(info *structInfo) map[string][]pathPart {
 			hops := make([]pathHop, 0, len(cp.hops)+1)
 			hops = append(hops, hop)
 			hops = append(hops, cp.hops...)
-			direct[f.aliasLower+"."+childKey] = []pathPart{{
+			direct[info.key(f)+"."+childKey] = []pathPart{{
 				hops:      hops,
 				field:     cp.field,
 				index:     -1,
@@ -727,7 +867,7 @@ func (c *cache) buildDirectPaths(info *structInfo) map[string][]pathPart {
 // its alias's first-wins winner, the alias has no dot, and a bare alias is a
 // valid path.
 func directEligible(info *structInfo, f *fieldInfo) bool {
-	if info.fieldsByName[f.aliasLower] != f || strings.IndexByte(f.aliasLower, '.') >= 0 {
+	if info.fieldsByName[info.key(f)] != f || strings.IndexByte(f.aliasLower, '.') >= 0 {
 		return false
 	}
 	return f.endsPath()
@@ -736,6 +876,11 @@ func directEligible(info *structInfo, f *fieldInfo) bool {
 // endsPath reports whether a path may end at f: a slice of structs needs an index after it, a map field a key.
 func (f *fieldInfo) endsPath() bool {
 	return !f.takesIndex() && f.mapValue == nil
+}
+
+// promotes reports whether f is an embedded struct whose fields are promoted.
+func (f *fieldInfo) promotes() bool {
+	return f.isAnonymous && indirectType(f.typ).Kind() == reflect.Struct && !f.whole
 }
 
 // takesIndex reports whether a path through f must carry a slice element
@@ -761,8 +906,10 @@ func (c *cache) needsDefaultsWalk(t reflect.Type, tag string, visited map[reflec
 	visited[t] = true
 	for i := 0; i < t.NumField(); i++ {
 		field := t.Field(i)
-		// Mirror the anonymousPtrFields filter: only exported anonymous
-		// pointers are ever allocated, so only they justify the walk.
+		// Only exported anonymous pointers are ever allocated, so only they
+		// justify the walk. One that leads back to t counts as well, though
+		// it is not allocated: leadsBack is settled by this answer, so the
+		// answer cannot wait for it, and the walk then finds nothing to do.
 		if field.Anonymous && field.Type.Kind() == reflect.Pointer && field.IsExported() {
 			return true
 		}
@@ -774,6 +921,125 @@ func (c *cache) needsDefaultsWalk(t reflect.Type, tag string, visited map[reflec
 			return true
 		}
 		if c.needsDefaultsWalk(field.Type, tag, visited) {
+			return true
+		}
+	}
+	return false
+}
+
+// pointedSet is the set of types of the structs that a pointer field leads to
+// anywhere in the tree of a struct: the types as typeAddr gives them, and the
+// typeBit of each.
+type pointedSet struct {
+	types []uintptr
+	bits  uint64
+}
+
+// pointedTypes returns the pointedSet of the struct info describes. A walk
+// that starts there can come to a struct a second time only through a
+// pointer, so only to a struct of one of these types, or to the destination
+// within a struct a pointer leads to: the others it need not record. It is
+// worked out when a walk first asks, as few do.
+func (c *cache) pointedTypes(info *structInfo) *pointedSet {
+	if p := info.pointed.Load(); p != nil {
+		return p
+	}
+	tag := info.tag
+	root := typeAddr(info.typ)
+	found := &pointedSet{types: []uintptr{root}, bits: typeBit(root)}
+	visited := map[reflect.Type]bool{}
+	var visit func(reflect.Type)
+	visit = func(t reflect.Type) {
+		if visited[t] {
+			return
+		}
+		visited[t] = true
+		for i := 0; i < t.NumField(); i++ {
+			field := t.Field(i)
+			if alias, _ := fieldAlias(field, tag); alias == "-" {
+				continue
+			}
+			ft := field.Type
+			if ft.Kind() == reflect.Pointer {
+				if ft = ft.Elem(); ft.Kind() == reflect.Struct && !slices.Contains(found.types, typeAddr(ft)) {
+					found.types = append(found.types, typeAddr(ft))
+					found.bits |= typeBit(typeAddr(ft))
+				}
+			}
+			if ft.Kind() == reflect.Struct {
+				visit(ft)
+			}
+		}
+	}
+	visit(info.typ)
+	info.pointed.Store(found)
+	return found
+}
+
+// leadsBack reports whether f, an embedded field of struct t, is a pointer to
+// a struct that leads back to t. A build descends into struct values and
+// embedded struct pointers, and no struct holds itself through values alone,
+// so every way back to a type being built passes through such a pointer: with
+// none expanded, every build ends. The answer depends on the types and the
+// configuration alone, not on the order the types are built in, so the
+// metadata can be cached.
+//
+// Go shadows all a pointer back to t reaches. What one back to another struct
+// of the cycle reaches, as when two structs embed pointers to each other, Go
+// promotes; here keys reach it only by naming the embedded fields.
+//
+// planned reports whether t has a defaults plan, see reaches.
+func (c *cache) leadsBack(f *fieldInfo, t reflect.Type, tag string, planned bool) bool {
+	// Only the plan expands a pointer to a struct decoded as a whole.
+	if f.typ.Kind() != reflect.Pointer || f.whole && !planned {
+		return false
+	}
+	et := f.typ.Elem()
+	return et.Kind() == reflect.Struct && c.reaches(et, t, tag, planned, map[reflect.Type]bool{})
+}
+
+// reaches reports whether struct type from is target, or holds it through the
+// fields a build descends into: struct values and embedded struct pointers,
+// other than the skipped ones. It follows embedded pointers whether or not
+// they lead back themselves, so that the answer does not depend on the order
+// the types are built in.
+//
+// Nothing but the defaults plan descends into a struct decoded as a whole, so
+// one is followed only where there is a plan. planned reports whether target
+// has one, which then holds for every struct on a way back to it: each holds
+// all the others, and with them the same defaults and pointers to allocate.
+// Without a plan no build comes back through such a field, and the embedded
+// pointers before it are expanded as they always were.
+func (c *cache) reaches(from, target reflect.Type, tag string, planned bool, seen map[reflect.Type]bool) bool {
+	if from == target {
+		return true
+	}
+	if seen[from] {
+		return false
+	}
+	seen[from] = true
+	for i := 0; i < from.NumField(); i++ {
+		sf := from.Field(i)
+		ft := sf.Type
+		if sf.Anonymous && ft.Kind() == reflect.Pointer {
+			ft = ft.Elem()
+		}
+		if ft.Kind() != reflect.Struct {
+			continue
+		}
+		alias, options := fieldAlias(sf, tag)
+		if alias == "-" {
+			continue
+		}
+		// The plan leaves a defaulted named struct alone as well. Whether the
+		// field is decoded whole only matters in these two cases, and is
+		// costly to find out, so no other case asks.
+		if !planned || !sf.Anonymous && options.getDefaultOptionValue() != "" {
+			if f := c.createField(sf, "", tag); f != nil && f.whole {
+				continue
+			}
+		}
+		if c.reaches(ft, target, tag, planned, seen) {
 			return true
 		}
 	}
@@ -792,9 +1058,11 @@ func (c *cache) createField(field reflect.StructField, parentAlias, tag string) 
 	if parentAlias != "" {
 		canonicalAlias = parentAlias + "." + alias
 	}
+	name, _ := parseTag(field.Tag.Get(tag))
+	tagged := name != ""
 	if field.Type.Kind() == reflect.Map && c.converter(field.Type) == nil &&
 		!isTextUnmarshaler(reflect.Zero(field.Type)).IsValid {
-		return c.createMapField(field, alias, canonicalAlias, options, tag)
+		return c.createMapField(field, alias, canonicalAlias, options, tag, tagged)
 	}
 	// Check if the type is supported and don't cache it if not.
 	// First let's get the basic type.
@@ -854,6 +1122,7 @@ func (c *cache) createField(field reflect.StructField, parentAlias, tag string) 
 		alias:            alias,
 		aliasLower:       utilstrings.ToLower(alias),
 		canonicalAlias:   canonicalAlias,
+		tagged:           tagged,
 		unmarshalerInfo:  m,
 		derefUnmarshaler: derefU,
 		elemUnmarshaler:  elemU,
@@ -874,7 +1143,7 @@ func (c *cache) createField(field reflect.StructField, parentAlias, tag string) 
 // scalars, types with a converter or encoding.TextUnmarshaler, pointers to
 // them, and slices of them. A map with no converter of its own is not
 // otherwise decodable, so any other map field is ignored, as before.
-func (c *cache) createMapField(field reflect.StructField, alias, canonicalAlias string, options tagOptions, tag string) *fieldInfo {
+func (c *cache) createMapField(field reflect.StructField, alias, canonicalAlias string, options tagOptions, tag string, tagged bool) *fieldInfo {
 	t := field.Type
 	if t.Key().Kind() != reflect.String || t.Elem().Kind() == reflect.Map {
 		return nil
@@ -892,6 +1161,7 @@ func (c *cache) createMapField(field reflect.StructField, alias, canonicalAlias 
 		alias:          alias,
 		aliasLower:     utilstrings.ToLower(alias),
 		canonicalAlias: canonicalAlias,
+		tagged:         tagged,
 		isAnonymous:    field.Anonymous,
 		isRequired:     options.Contains("required"),
 		defaultValue:   options.getDefaultOptionValue(),
@@ -935,8 +1205,13 @@ func (c *cache) converter(t reflect.Type) *valueConverter {
 // ----------------------------------------------------------------------------
 
 type structInfo struct {
-	fields             []*fieldInfo
-	fieldsByName       map[string]*fieldInfo
+	typ          reflect.Type // the struct described
+	tag          string       // the alias tag it was built with
+	fields       []*fieldInfo
+	fieldsByName map[string]*fieldInfo
+	// foldedByName holds, under ExactNames, the fields by lowercase alias, so a
+	// tag in another case is still found, for otherSpelling to refuse.
+	foldedByName       map[string]*fieldInfo
 	anonymousPtrFields []int
 	// requiredGroups lists the required keys in a stable order, so each has
 	// an index the satisfied-group bitset can address; requiredPrefixes maps
@@ -959,6 +1234,8 @@ type structInfo struct {
 	hasMapFields bool
 	// defaults is the setDefaults walk of this struct tree, see buildDefaults.
 	defaults defaultsPlan
+	// pointed caches pointedTypes for a walk that starts at this struct.
+	pointed atomic.Pointer[pointedSet]
 	// needsDefaultsWalk reports whether the setDefaults walk can have any
 	// effect on this struct tree: it is set when a default tag option or an
 	// anonymous embedded pointer field (which the walk allocates) exists
@@ -966,33 +1243,96 @@ type structInfo struct {
 	needsDefaultsWalk bool
 	// requiredMixedCase is set if a required path or prefix is not lowercase.
 	requiredMixedCase bool
+	// exact is set when the info was built for ExactNames
+	exact bool
+	// caseTwins is set if hasCaseTwins: the fold index is then left empty.
+	caseTwins bool
 }
 
-// addByName indexes fields by lowercase alias; the first field of an alias wins.
-func (i *structInfo) addByName(fields []*fieldInfo) {
+// addByName indexes fields by name (see key), without the embedded structs if
+// skipEmbedded is set; the first field of a name wins.
+func (i *structInfo) addByName(fields []*fieldInfo, skipEmbedded bool) {
 	for _, field := range fields {
-		if _, exists := i.fieldsByName[field.aliasLower]; !exists {
-			i.fieldsByName[field.aliasLower] = field
+		if skipEmbedded && field.promotes() {
+			continue
+		}
+		if _, exists := i.fieldsByName[i.key(field)]; !exists {
+			i.fieldsByName[i.key(field)] = field
 		}
 	}
 }
 
+// key is the name f is indexed by: its alias in lower case, or under
+// ExactNames, for a tagged field, its tag as written.
+func (i *structInfo) key(f *fieldInfo) string {
+	if i.exact && f.tagged {
+		return f.alias
+	}
+	return f.aliasLower
+}
+
+// names returns the names a key reaches f by in i: its alias, or under
+// ExactNames the one name that reaches f, none for an embedded struct.
+func (i *structInfo) names(f *fieldInfo) []string {
+	if !i.exact {
+		return []string{f.alias}
+	}
+	if name, ok := i.exactName(f); ok {
+		return []string{name}
+	}
+	return nil
+}
+
+// requiredPaths is names plus, without ExactNames, the canonical alias.
+func (i *structInfo) requiredPaths(f *fieldInfo) []string {
+	if !i.exact {
+		return f.paths("")
+	}
+	return i.names(f)
+}
+
+// exactName returns the name ExactNames reaches f by in i: its alias, or for an
+// untagged field whose alias a tagged twin takes, its lower case.
+func (i *structInfo) exactName(f *fieldInfo) (string, bool) {
+	if f.promotes() {
+		return "", false
+	}
+	if i.get(f.alias) == f {
+		return f.alias, true
+	}
+	if !f.tagged && i.get(f.aliasLower) == f {
+		return f.aliasLower, true
+	}
+	return "", false
+}
+
 func (i *structInfo) get(alias string) *fieldInfo {
-	// fieldsByName is keyed by lowercase alias, so the raw probe settles an
-	// already-lowercase one without folding. A mixed-case alias is folded
-	// into a stack buffer and probed from there: the compiler elides the
-	// string conversion in a map index, so that allocates nothing either.
+	// fieldsByName is keyed by lowercase alias (or a tag as written, see key),
+	// so the raw probe settles an already-lowercase one without folding. A
+	// mixed-case alias is folded into a stack buffer and probed from there: the
+	// compiler elides the string conversion in a map index, so that allocates
+	// nothing either.
 	if field, ok := i.fieldsByName[alias]; ok {
 		return field
 	}
 	if n := len(alias); n <= maxDirectKeyLen {
 		var buf [maxDirectKeyLen]byte
 		if !foldASCIILower(buf[:], alias) {
+			if i.exact {
+				return i.foldedByName[alias] // a tag in another case
+			}
 			return nil // already lowercase: the probe above was conclusive
 		}
-		return i.fieldsByName[string(buf[:n])]
+		if field := i.fieldsByName[string(buf[:n])]; field != nil || !i.exact {
+			return field
+		}
+		return i.foldedByName[string(buf[:n])]
 	}
-	return i.fieldsByName[utilstrings.ToLower(alias)]
+	lower := utilstrings.ToLower(alias)
+	if field := i.fieldsByName[lower]; field != nil || !i.exact {
+		return field
+	}
+	return i.foldedByName[lower]
 }
 
 func (c *cache) buildRequiredFields(info *structInfo) []requiredGroup {
@@ -1013,18 +1353,26 @@ func (c *cache) buildRequiredFields(info *structInfo) []requiredGroup {
 		// Fields promoted through an embedded pointer are required as through a value.
 		if ft := indirectType(field.typ); ft.Kind() == reflect.Struct && (ft == field.typ || field.isAnonymous) && !field.whole {
 			nested := c.get(ft)
-			for _, prefix := range field.paths("") {
+			prefixes := info.requiredPaths(field)
+			for _, prefix := range prefixes {
 				nestedPrefix := prefix + "."
 				for _, group := range nested.requiredGroups {
 					requiredKey := field.canonicalAlias + "." + group.key
 					for _, nestedField := range group.fields {
-						add(requiredKey, newFieldWithPrefix(nestedField.fieldInfo, nestedPrefix+nestedField.prefix))
+						add(requiredKey, nestedField.below(nestedPrefix))
+					}
+				}
+			}
+			if len(prefixes) == 0 { // no key reaches the struct, yet its fields stay required
+				for _, group := range nested.requiredGroups {
+					for _, nestedField := range group.fields {
+						add(field.canonicalAlias+"."+group.key, newFieldWithPaths(nestedField.fieldInfo, "", nil))
 					}
 				}
 			}
 		}
 		if field.isRequired {
-			add(field.canonicalAlias, newFieldWithPrefix(field, ""))
+			add(field.canonicalAlias, newFieldWithPaths(field, "", info.requiredPaths(field)))
 		}
 	}
 	return groups
@@ -1047,7 +1395,7 @@ func buildRequiredIndex(info *structInfo) {
 			for _, path := range f.searchPaths {
 				lower := utilstrings.ToLower(path)
 				info.requiredMixedCase = info.requiredMixedCase || lower != path
-				addRequiredOwner(info.foldedRequiredPaths, lower, gi, f.typ)
+				addRequiredOwner(info.foldedRequiredPaths, lower, path, gi, f.typ)
 			}
 			typ := f.typ
 			if f.mapValue != nil {
@@ -1056,32 +1404,72 @@ func buildRequiredIndex(info *structInfo) {
 				typ = typ.Elem()
 			}
 			for _, dot := range f.searchPathDots {
-				addRequiredOwner(info.requiredPrefixes, dot, gi, typ)
+				addRequiredOwner(info.requiredPrefixes, dot, dot, gi, typ)
 				lower := utilstrings.ToLower(dot)
 				info.requiredMixedCase = info.requiredMixedCase || lower != dot
-				addRequiredOwner(info.foldedRequiredPrefixes, lower, gi, typ)
+				addRequiredOwner(info.foldedRequiredPrefixes, lower, dot, gi, typ)
 				info.maxRequiredPrefixLen = max(info.maxRequiredPrefixLen, len(dot))
 			}
 		}
 	}
 }
 
-// addRequiredOwner adds group gi to index[key], once per field type: several
-// fields of a group can reach the same key.
-func addRequiredOwner(index map[string][]requiredPrefix, key string, gi int, typ reflect.Type) {
+// addRequiredOwner adds group gi, reached by path, to index[key], once per
+// field type and path: several fields of a group can reach the same key.
+func addRequiredOwner(index map[string][]requiredPrefix, key, path string, gi int, typ reflect.Type) {
 	owners := index[key]
 	for _, o := range owners {
-		if o.group == gi && o.typ == typ {
+		if o.group == gi && o.typ == typ && o.path == path {
 			return
 		}
 	}
-	index[key] = append(owners, requiredPrefix{group: gi, typ: typ})
+	index[key] = append(owners, requiredPrefix{group: gi, typ: typ, path: path})
 }
 
-func containsAlias(infos []*structInfo, alias string) bool {
-	aliasKey := utilstrings.ToLower(alias)
+// keyReaches reports whether key reaches what path, equal to the start of key but
+// for case, leads to: under ExactNames it can name a twin, a tag differing
+// only in case.
+func (c *cache) keyReaches(info *structInfo, key, path string) bool {
+	if strings.HasPrefix(key, path) {
+		return true
+	}
+	a, errA := c.parsePathInfo(key, info)
+	b, errB := c.parsePathInfo(path+key[len(path):], info)
+	return errA == nil && errB == nil && slices.EqualFunc(a, b, samePart)
+}
+
+func samePart(a, b pathPart) bool {
+	return a.field == b.field && a.index == b.index &&
+		slices.EqualFunc(a.hops, b.hops, func(g, h pathHop) bool { return slices.Equal(g.index, h.index) })
+}
+
+// hasCaseTwins reports whether two fields of info, or of a struct its direct
+// paths reach, take names equal but for case, as ExactNames tags can.
+func (c *cache) hasCaseTwins(info *structInfo) bool {
+	if !info.exact {
+		return false
+	}
+	folded := make(map[string]bool, len(info.fieldsByName))
+	for key := range info.fieldsByName {
+		lower := utilstrings.ToLower(key)
+		if folded[lower] {
+			return true
+		}
+		folded[lower] = true
+	}
+	for _, f := range info.fields {
+		if f.typ.Kind() == reflect.Struct && !f.whole && directEligible(info, f) && c.get(f.typ).caseTwins {
+			return true
+		}
+	}
+	return false
+}
+
+// containsAlias reports whether a field of infos takes the name of f (see key);
+// under ExactNames an embedded struct takes none.
+func containsAlias(infos []*structInfo, f *fieldInfo) bool {
 	for _, info := range infos {
-		if _, ok := info.fieldsByName[aliasKey]; ok {
+		if g, ok := info.fieldsByName[info.key(f)]; ok && (!info.exact || !g.promotes()) {
 			return true
 		}
 	}
@@ -1108,6 +1496,9 @@ type fieldInfo struct {
 	// For instance, if the alias is "N" and this field is an embedded field
 	// in a struct "X", canonicalAlias will be "X.N".
 	canonicalAlias string
+	// tagged is set when the alias comes from the tag, which ExactNames then
+	// matches as written.
+	tagged bool
 	// unmarshalerInfo contains information regarding the
 	// encoding.TextUnmarshaler implementation of the field type.
 	unmarshalerInfo unmarshaler
@@ -1130,7 +1521,9 @@ type fieldInfo struct {
 	whole bool
 	// isSliceOfStructs indicates if the field type is a slice of structs.
 	isSliceOfStructs bool
-	// isAnonymous indicates whether the field is embedded in the struct.
+	// isAnonymous indicates whether the field is embedded in the struct, and
+	// expanded as such: an embedded pointer leading back to the struct is a
+	// named field instead (see leadsBack).
 	isAnonymous  bool
 	isRequired   bool
 	defaultValue string
@@ -1149,6 +1542,24 @@ type fieldInfo struct {
 type defaultsPlan struct {
 	allocs [][]int // nil embedded pointers to allocate, parents first
 	steps  []defaultStep
+	// structs lists the structs the steps lie in other than the plan's own,
+	// each after the one that holds it; see defaultsWalk.
+	structs []planStruct
+	// types has the typeBit of each of structs set.
+	types uint64
+	// aliases reports that two of structs could be one struct in a
+	// destination the caller filled: they are of one type, and at least one
+	// of them is reached through a pointer.
+	aliases bool
+}
+
+// planStruct is a struct a defaults plan reaches without a pointer step: one
+// held by value, or behind an embedded pointer the plan expands.
+type planStruct struct {
+	index  []int   // to the struct, or to the embedded pointer to it
+	typ    uintptr // the struct's type, as typeAddr gives it
+	parent int     // the one of defaultsPlan.structs holding it, or -1
+	ptr    bool    // index ends at an embedded pointer
 }
 
 // defaultStep is a defaulted field, or a named struct pointer walked when set,
@@ -1157,6 +1568,7 @@ type defaultStep struct {
 	field *fieldInfo
 	index []int
 	keys  []string
+	in    int // the one of defaultsPlan.structs holding the field, or -1
 }
 
 // fieldDefault is what setDefaults assigns for a field's default option:
@@ -1292,11 +1704,12 @@ type foldIndex struct {
 }
 
 type foldSlot struct {
-	key   string // lowercase key; "" marks a free slot, since no path is empty
+	key   string // "" marks a free slot, since no path is empty
 	parts []pathPart
 }
 
-// newFoldIndex indexes paths, whose keys are lowercase and non-empty.
+// newFoldIndex indexes paths, whose keys are non-empty and differ in more
+// than case.
 func newFoldIndex(paths map[string][]pathPart) foldIndex {
 	if len(paths) == 0 {
 		return foldIndex{}

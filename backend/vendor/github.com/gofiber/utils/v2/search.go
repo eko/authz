@@ -265,10 +265,14 @@ const (
 func foldEqualWords(x, y uint64) bool {
 	d := x ^ y
 	if d&^caseBitLanes != 0 {
-		return false // a lane differs in more than the case bit; only a shortcut for the test below
+		return false // a lane differs in more than the case bit
 	}
-	// The lanes that differ do so in the case bit alone, which is a match only for a letter.
-	return d&^(swar.MatchRangeMask(x|caseBitLanes, 'a', 'z')>>2) == 0
+	// The lanes that differ do so in the case bit alone, which d<<2 moves to the top of each: a
+	// match only for a letter. The two sums have that bit from 'a' and from past 'z' on, so their
+	// XOR has it for a letter, in seven bits; a lane of 0x80 or more has it in x.
+	b := (x | caseBitLanes) & swar.LowSeven
+	letter := (b + (0x80-'a')*swar.Ones) ^ (b + (0x80-'z'-1)*swar.Ones)
+	return d<<2&(^letter|x) == 0
 }
 
 // foldEqualAt requires len(needle) >= 8 and s[pos:pos+len(needle)] within s.
