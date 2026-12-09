@@ -23,11 +23,12 @@ func EqualFold[S byteSeq](b, s S) bool {
 		return false
 	}
 
+	// The words are loaded in the condition that compares them. On lines of their own the two
+	// calls, which are inlined, each leave a one-byte no-op in the loop: the mark of an inlined
+	// call needs an instruction of its own line to ride on, and a load has the line of Load8.
 	i := 0
 	for ; i <= n-8; i += 8 {
-		x := swar.Load8(b, i)
-		y := swar.Load8(s, i)
-		if x != y && !foldEqualWords(x, y) {
+		if x, y := swar.Load8(b, i), swar.Load8(s, i); x != y && !foldEqualWords(x, y) {
 			return false
 		}
 	}
@@ -35,9 +36,10 @@ func EqualFold[S byteSeq](b, s S) bool {
 		return true
 	}
 	if n >= 8 {
-		x := swar.Load8(b, n-8)
-		y := swar.Load8(s, n-8)
-		return x == y || foldEqualWords(x, y)
+		if x, y := swar.Load8(b, n-8), swar.Load8(s, n-8); x != y && !foldEqualWords(x, y) {
+			return false
+		}
+		return true
 	}
 	if n >= 4 {
 		// 4..7 bytes: two overlapping 4-byte windows packed into one word.
