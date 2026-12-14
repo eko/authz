@@ -209,12 +209,8 @@ When you need to convert entire applications or reuse `net/http` middleware chai
 Fiber also adapts Express-style callbacks that operate on the lightweight `fiber.Req` and `fiber.Res` helper interfaces. This lets you port middleware and route handlers from Express-inspired codebases while keeping Fiber's router features:
 
 ```go
-// Request/response handlers (2-argument)
-app.Get("/", func(req fiber.Req, res fiber.Res) error {
-    return res.SendString("Hello from Express-style handlers!")
-})
-
-// Middleware with an error-returning next callback (3-argument)
+// Middleware with an error-returning next callback (3-argument). Register
+// middleware before the routes it should run for: handlers run in order
 app.Use(func(req fiber.Req, res fiber.Res, next func() error) error {
     if req.IP() == "192.168.1.254" {
         return res.SendStatus(fiber.StatusForbidden)
@@ -228,6 +224,11 @@ app.Use(func(req fiber.Req, res fiber.Res, next func()) {
         return // stop the chain without calling next
     }
     next()
+})
+
+// Request/response handlers (2-argument)
+app.Get("/", func(req fiber.Req, res fiber.Res) error {
+    return res.SendString("Hello from Express-style handlers!")
 })
 ```
 
@@ -414,7 +415,7 @@ import (
     "log"
 
     "github.com/gofiber/fiber/v3"
-    "github.com/gofiber/template/pug"
+    "github.com/gofiber/template/pug/v3"
 )
 
 func main() {
@@ -543,7 +544,7 @@ curl -H "Origin: http://example.com" --verbose http://localhost:3000
 
 ### Custom 404 Response
 
-📖 [HTTP Methods](https://docs.gofiber.io/api/ctx#status)
+📖 [Custom 404 responses](https://docs.gofiber.io/extra/faq#how-do-i-handle-custom-404-responses)
 
 ```go title="Example"
 package main
@@ -552,14 +553,13 @@ import (
     "log"
 
     "github.com/gofiber/fiber/v3"
+    "github.com/gofiber/fiber/v3/middleware/static"
 )
 
 func main() {
     app := fiber.New()
 
     // Define routes
-    app.Get("/", static.New("./public"))
-
     app.Get("/demo", func(c fiber.Ctx) error {
         return c.SendString("This is a demo page!")
     })
@@ -567,6 +567,8 @@ func main() {
     app.Post("/register", func(c fiber.Ctx) error {
         return c.SendString("Registration successful!")
     })
+
+    app.Get("/*", static.New("./public"))
 
     // Middleware to handle 404 Not Found
     app.Use(func(c fiber.Ctx) error {
@@ -627,8 +629,8 @@ package main
 import (
     "log"
 
+    "github.com/gofiber/contrib/v3/websocket"
     "github.com/gofiber/fiber/v3"
-    "github.com/gofiber/fiber/v3/middleware/websocket"
 )
 
 func main() {
@@ -637,6 +639,9 @@ func main() {
     // WebSocket route
     app.Get("/ws", websocket.New(func(c *websocket.Conn) {
         defer c.Close()
+        // Without a limit, one message can be as large as the client wants:
+        // ReadMessage buffers all of it
+        c.SetReadLimit(64 << 10) // 64 KiB
         for {
             // Read message from client
             mt, msg, err := c.ReadMessage()
@@ -644,7 +649,7 @@ func main() {
                 log.Println("read:", err)
                 break
             }
-            log.Printf("recv: %s", msg)
+            log.Printf("recv: %q", msg) // %q: a client message can carry line breaks and terminal escapes
 
             // Write message back to client
             err = c.WriteMessage(mt, msg)
@@ -674,7 +679,6 @@ import (
     "time"
 
     "github.com/gofiber/fiber/v3"
-    "github.com/valyala/fasthttp"
 )
 
 func main() {
@@ -687,7 +691,7 @@ func main() {
         c.Set("Connection", "keep-alive")
         c.Set("Transfer-Encoding", "chunked")
 
-        c.Context().SetBodyStreamWriter(func(w *bufio.Writer) {
+        return c.SendStreamWriter(func(w *bufio.Writer) {
             var i int
             for {
                 i++
@@ -695,12 +699,14 @@ func main() {
                 fmt.Fprintf(w, "data: Message: %s\n\n", msg)
                 fmt.Println(msg)
 
-                w.Flush()
+                // Stop once the client is gone: a loop that ignores this error
+                // keeps its goroutine running after every disconnect
+                if err := w.Flush(); err != nil {
+                    return
+                }
                 time.Sleep(5 * time.Second)
             }
         })
-
-        return nil
     })
 
     log.Fatal(app.Listen(":3000"))
@@ -755,9 +761,13 @@ func main() {
         // Using TrustProxy: true with unrestricted IPs can lead to IP spoofing
         TrustProxy: true,
         TrustProxyConfig: fiber.TrustProxyConfig{
-            Proxies: []string{"10.0.0.0/8", "172.16.0.0/12"}, // Example: Internal network ranges only
+            // The address of your reverse proxy. Trusting whole private ranges lets
+            // any host in them, not only the proxy, set the client IP
+            Proxies: []string{"10.0.0.10"},
         },
         ProxyHeader: fiber.HeaderXForwardedFor,
+        // Resolve one client IP from the X-Forwarded-For chain instead of the raw header
+        EnableIPValidation: true,
     })
 
     // Define routes
@@ -783,6 +793,7 @@ Here is a list of middleware that are included within the Fiber framework.
 | [compress](https://github.com/gofiber/fiber/tree/main/middleware/compress)           | Compression middleware for Fiber, with support for `deflate`, `gzip`, `brotli` and `zstd`.                                                                             |
 | [cors](https://github.com/gofiber/fiber/tree/main/middleware/cors)                   | Enable cross-origin resource sharing (CORS) with various options.                                                                                                       |
 | [csrf](https://github.com/gofiber/fiber/tree/main/middleware/csrf)                   | Protect from CSRF exploits.                                                                                                                                             |
+| [deprecation](https://github.com/gofiber/fiber/tree/main/middleware/deprecation)     | Marks routes as deprecated with the `Deprecation` (RFC 9745) and `Sunset` (RFC 8594) headers and their `Link` relations.                                                |
 | [earlydata](https://github.com/gofiber/fiber/tree/main/middleware/earlydata)         | Adds support for TLS 1.3's early data ("0-RTT") feature.                                                                                                                |
 | [encryptcookie](https://github.com/gofiber/fiber/tree/main/middleware/encryptcookie) | Encrypt middleware which encrypts cookie values.                                                                                                                        |
 | [envvar](https://github.com/gofiber/fiber/tree/main/middleware/envvar)               | Expose environment variables with providing an optional config.                                                                                                         |
@@ -827,7 +838,7 @@ For more articles, middlewares, examples, or tools, check our [awesome list](htt
 
 If you want to say **Thank You** and/or support the active development of `Fiber`:
 
-1. Add a [GitHub Star](https://github.com/gofiber/fiber#%EF%B8%8F-stargazers) to the project.
+1. Add a [GitHub Star](https://github.com/gofiber/fiber/stargazers) to the project.
 2. Tweet about the project [on your 𝕏 (Twitter)](https://x.com/intent/tweet?text=Fiber%20is%20an%20Express%20inspired%20%23web%20%23framework%20built%20on%20top%20of%20Fasthttp%2C%20the%20fastest%20HTTP%20engine%20for%20%23Go.%20Designed%20to%20ease%20things%20up%20for%20%23fast%20development%20with%20zero%20memory%20allocation%20and%20%23performance%20in%20mind%20%F0%9F%9A%80%20https%3A%2F%2Fgithub.com%2Fgofiber%2Ffiber).
 3. Write a review or tutorial on [Medium](https://medium.com/), [Dev.to](https://dev.to/) or your personal blog.
 4. Support the project by becoming a [GitHub Sponsor](https://github.com/sponsors/gofiber).
@@ -859,13 +870,12 @@ Fiber is an open-source project that runs on donations to pay the bills, e.g., o
 <table>
 <tr><td valign="top"><strong>🔥 Fiber Guardian</strong></td><td><a href="https://www.coderabbit.ai/?utm_source=cr_org&amp;utm_medium=github" title="@coderabbitai"><img src="https://github.com/coderabbitai.png" width="50" alt="@coderabbitai" /></a></td></tr>
 <tr><td valign="top"><strong>☕ Fiber Supporter</strong></td><td><a href="https://ndole.studio" title="@NdoleStudio"><img src="https://github.com/NdoleStudio.png" width="34" alt="@NdoleStudio" /></a></td></tr>
-<tr><td valign="top"><strong>🪴 Fiber Friend</strong></td><td><a href="https://www.kamaslau.com" title="@kamaslau"><img src="https://github.com/kamaslau.png" width="32" alt="@kamaslau" /></a>&nbsp;<a href="https://github.com/simonheisstpeter" title="@simonheisstpeter"><img src="https://github.com/simonheisstpeter.png" width="32" alt="@simonheisstpeter" /></a></td></tr>
+<tr><td valign="top"><strong>🪴 Fiber Friend</strong></td><td><a href="https://www.kamaslau.com/works?utm_source=github&amp;utm_medium=profile&amp;utm_campaign=always-on" title="@kamaslau"><img src="https://github.com/kamaslau.png" width="32" alt="@kamaslau" /></a>&nbsp;<a href="https://github.com/simonheisstpeter" title="@simonheisstpeter"><img src="https://github.com/simonheisstpeter.png" width="32" alt="@simonheisstpeter" /></a></td></tr>
 </table>
 
 ### 🎁 One-time Sponsors
 
 <table>
-<tr><td valign="top"><strong>🚀 Fiber Hero</strong></td><td><a href="https://www.thanks.dev" title="@thnxdev"><img src="https://github.com/thnxdev.png" width="40" alt="@thnxdev" /></a></td></tr>
 <tr><td valign="top"><strong>🪴 Fiber Friend</strong></td><td><a href="https://github.com/Gl1tchedPixzl" title="@Gl1tchedPixzl"><img src="https://github.com/Gl1tchedPixzl.png" width="26" alt="@Gl1tchedPixzl" /></a></td></tr>
 </table>
 <!-- sponsors -->
@@ -879,11 +889,13 @@ Fiber is an open-source project that runs on donations to pay the bills, e.g., o
 
 ## ⭐️ Stargazers
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://next.ossinsight.io/widgets/official/analyze-repo-stars-history/thumbnail.png?repo_id=234231371&image_size=auto&color_scheme=dark" />
-  <source media="(prefers-color-scheme: light)" srcset="https://next.ossinsight.io/widgets/official/analyze-repo-stars-history/thumbnail.png?repo_id=234231371&image_size=auto&color_scheme=light" />
-  <img src="https://next.ossinsight.io/widgets/official/analyze-repo-stars-history/thumbnail.png?repo_id=234231371&image_size=auto&color_scheme=light" alt="Stargazers over time" />
-</picture>
+<a href="https://www.star-history.com/?repos=gofiber%2Ffiber&type=date&legend=top-left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=gofiber/fiber&type=date&theme=dark&legend=top-left" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=gofiber/fiber&type=date&legend=top-left" />
+    <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=gofiber/fiber&type=date&legend=top-left" />
+  </picture>
+</a>
 
 ## 🧾 License
 
