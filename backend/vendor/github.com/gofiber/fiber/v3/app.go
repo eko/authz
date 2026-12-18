@@ -32,6 +32,7 @@ import (
 	"github.com/gofiber/fiber/v3/binder"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
 	"github.com/gofiber/fiber/v3/internal/nilerror"
+	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/log"
 )
 
@@ -102,6 +103,11 @@ type App struct {
 	// headerHook is the HeaderReceived callback hookHeaderReceived installed, kept
 	// to tell it from one set since
 	headerHook func(*fasthttp.RequestHeader) fasthttp.RequestConfig
+	// connStateHook is the ConnState callback hookConnState installed, as headerHook
+	connStateHook func(net.Conn, fasthttp.ConnState)
+	// runs are the runs of Listen, Listener and the prefork processes that have not
+	// returned yet (see gracefulRun); every shutdown drains them. Guarded by mutex.
+	runs map[*gracefulRun]struct{}
 	// Route stack divided by HTTP methods
 	stack [][]*Route
 	// customConstraints is a list of external constraints
@@ -131,12 +137,14 @@ type App struct {
 	handlersCount uint32
 	// contains the information if the route stack has been changed to build the optimized tree
 	hasRoutesRefreshed bool
-	connStateHooked    bool
 	// hasCustomCtx tracks whether app uses a custom context implementation
 	hasCustomCtx bool
 	// hasParamRoutes tracks whether any route consults the per-request slash
 	// count (rebuilt with the tree); when false the count is skipped entirely
 	hasParamRoutes bool
+	// shutdownPending is set by a shutdown that found no run to drain, and taken by
+	// the next run, which then returns without serving. Guarded by mutex.
+	shutdownPending bool
 }
 
 type viewsLockKey struct {
@@ -168,7 +176,8 @@ func (s *viewsLockStore) get(views Views) *sync.RWMutex {
 	case reflect.Pointer, reflect.Chan, reflect.Func, reflect.Map, reflect.Slice, reflect.UnsafePointer:
 		key.ptr = viewValue.Pointer()
 	default:
-		if viewValue.Type().Comparable() {
+		// The value, not its type: hashing a struct whose interface field holds a map panics.
+		if viewValue.Comparable() {
 			key.view = views
 		}
 	}
@@ -350,6 +359,10 @@ type Config struct { //nolint:govet // Aligning the struct fields is not necessa
 
 	// CompressedFileSuffixes adds suffix to the original file name and
 	// tries saving the resulting compressed file under the new file name.
+	// Only the gzip, br and zstd keys are allowed; missing or empty entries
+	// fall back to the defaults. Any other key, a suffix that is only
+	// whitespace or contains a path separator or "..", or two suffixes that
+	// are equal case-insensitively make New panic.
 	//
 	// Default: map[string]string{"gzip": ".fiber.gz", "br": ".fiber.br", "zstd": ".fiber.zst"}
 	CompressedFileSuffixes map[string]string `json:"compressed_file_suffixes"`
@@ -364,9 +377,9 @@ type Config struct { //nolint:govet // Aligning the struct fields is not necessa
 
 	// GETOnly rejects every method except GET and HEAD if set to true.
 	// This option is useful as anti-DoS protection for servers
-	// accepting only GET requests. The request size is limited
-	// by ReadBufferSize if GETOnly is set. A rejected request gets 405 with
-	// "Allow: GET, HEAD", and no middleware runs for it.
+	// accepting only GET requests. It refuses methods only: the body of a
+	// GET or HEAD is still read up to BodyLimit. A rejected request gets 405
+	// with "Allow: GET, HEAD", and no middleware runs for it.
 	//
 	// Default: false
 	GETOnly bool `json:"get_only"`
@@ -728,6 +741,45 @@ func asFiberError(err error) (*Error, bool) {
 	return target, matched
 }
 
+// normalizeCompressedFileSuffixes fills the suffixes fasthttp needs from
+// Fiber's defaults and validates the configured ones. fasthttp silently
+// replaces a map that misses gzip, br or zstd, or repeats a suffix, with its
+// global defaults, which turns a partial configuration into a no-op.
+func normalizeCompressedFileSuffixes(configured map[string]string) (map[string]string, error) {
+	suffixes := map[string]string{
+		"gzip": ".fiber.gz",
+		"br":   ".fiber.br",
+		"zstd": ".fiber.zst",
+	}
+	for encoding, suffix := range configured {
+		if _, ok := suffixes[encoding]; !ok {
+			return nil, fmt.Errorf("fiber: CompressedFileSuffixes key %q is not supported; fasthttp reads only the gzip, br and zstd suffixes", encoding)
+		}
+		if suffix == "" {
+			continue
+		}
+		suffix = utils.TrimSpace(suffix)
+		if suffix == "" {
+			return nil, fmt.Errorf("fiber: CompressedFileSuffixes[%q] is only whitespace", encoding)
+		}
+		if strings.ContainsAny(suffix, "/\\") || strings.Contains(suffix, "..") {
+			return nil, fmt.Errorf("fiber: CompressedFileSuffixes[%q] is %q; a suffix must not contain a path separator or \"..\"", encoding, suffix)
+		}
+		suffixes[encoding] = suffix
+	}
+	encodings := []string{"gzip", "br", "zstd"}
+	for i, first := range encodings {
+		for _, second := range encodings[i+1:] {
+			// strings.EqualFold, not a lowercased map key: the suffixes may
+			// differ outside ASCII, and utils.ToLower folds ASCII only.
+			if strings.EqualFold(suffixes[first], suffixes[second]) {
+				return nil, fmt.Errorf("fiber: CompressedFileSuffixes for %q and %q are both %q; the gzip, br and zstd suffixes must be different", first, second, suffixes[second])
+			}
+		}
+	}
+	return suffixes, nil
+}
+
 // New creates a new Fiber named instance.
 //
 //	app := fiber.New()
@@ -794,13 +846,11 @@ func New(config ...Config) *App {
 	if app.config.WriteBufferSize <= 0 {
 		app.config.WriteBufferSize = DefaultWriteBufferSize
 	}
-	if app.config.CompressedFileSuffixes == nil {
-		app.config.CompressedFileSuffixes = map[string]string{
-			"gzip": ".fiber.gz",
-			"br":   ".fiber.br",
-			"zstd": ".fiber.zst",
-		}
+	suffixes, err := normalizeCompressedFileSuffixes(app.config.CompressedFileSuffixes)
+	if err != nil {
+		panic(err)
 	}
+	app.config.CompressedFileSuffixes = suffixes
 
 	if app.config.Immutable {
 		app.toString = toStringImmutable
@@ -1397,6 +1447,12 @@ func (app *App) HandlersCount() uint32 {
 //	// ...
 //	app.Shutdown()
 //
+// A shutdown that comes before the server serves is not lost, even one right after the go statement
+// above: it stops the Listen and Listener calls that are still starting up, and when none is running, the
+// next one. Such a call finishes its startup and then returns nil, or the error of a startup that
+// failed, serving at most until the OnPreShutdown hooks are done. The next call that takes a shutdown
+// kept for it logs a warning, and a prefork master that takes one returns without spawning children.
+//
 // Shutdown does not close keepalive connections so its recommended to set ReadTimeout to something else than 0.
 func (app *App) Shutdown() error {
 	return app.ShutdownWithContext(context.Background())
@@ -1408,6 +1464,8 @@ func (app *App) Shutdown() error {
 //
 // Make sure the program doesn't exit and waits instead for ShutdownWithTimeout to return.
 //
+// Like Shutdown, it also stops a Listen or Listener call that has not started to serve yet.
+//
 // ShutdownWithTimeout does not close keepalive connections so its recommended to set ReadTimeout to something else than 0.
 func (app *App) ShutdownWithTimeout(timeout time.Duration) error {
 	ctx, cancelFunc := context.WithTimeout(context.Background(), timeout)
@@ -1417,21 +1475,25 @@ func (app *App) ShutdownWithTimeout(timeout time.Duration) error {
 
 // ShutdownWithContext shuts down the server and stops waiting once ctx is done; connections still active are not closed.
 //
-// Make sure the program doesn't exit and waits instead for ShutdownWithTimeout to return.
+// Make sure the program doesn't exit and waits instead for ShutdownWithContext to return.
+//
+// Like Shutdown, it also stops a Listen or Listener call that has not started to serve yet.
 //
 // ShutdownWithContext does not close keepalive connections so its recommended to set ReadTimeout to something else than 0.
 func (app *App) ShutdownWithContext(ctx context.Context) error {
-	return app.runShutdown(ctx, nil)
+	return app.runShutdown(ctx)
 }
 
-// runShutdown is the body of ShutdownWithContext, which passes a nil afterPreHooks. The graceful
-// shutdown of a GracefulContext passes a function that tells its run the server is about to
-// stop accepting, and runShutdown calls it once the OnPreShutdown hooks are done, right before
-// the server is told to stop. A Serve that has not registered its listener by then closes
-// nothing in that shutdown, and the listener of the run finds the news instead.
-func (app *App) runShutdown(ctx context.Context, afterPreHooks func()) error {
+// runShutdown is the body of ShutdownWithContext and of the shutdown a GracefulContext starts.
+// Once the OnPreShutdown hooks are done, right before the server is told to stop, it tells the
+// runs of the app that the server is about to stop accepting (see beginDraining). A Serve that
+// has not registered its listener by then closes nothing in fasthttp's shutdown, and the listener
+// of its run finds the news instead.
+func (app *App) runShutdown(ctx context.Context) error {
 	app.mutex.Lock()
 	server := app.server
+	// A shutdown that begins while a run is alive is that run's, even if another shutdown ends it first.
+	keep := len(app.runs) == 0
 	app.mutex.Unlock()
 
 	if server == nil {
@@ -1448,9 +1510,7 @@ func (app *App) runShutdown(ctx context.Context, afterPreHooks func()) error {
 	// `defer ...(err)` would capture the nil value at registration time.
 	defer func() { app.hooks.executeOnPostShutdownHooks(err) }()
 
-	if afterPreHooks != nil {
-		afterPreHooks()
-	}
+	app.beginDraining(keep)
 
 	err = server.ShutdownWithContext(ctx)
 	return err
@@ -1550,7 +1610,9 @@ func (app *App) Test(req *http.Request, config ...TestConfig) (*http.Response, e
 	var served net.Conn = conn
 	if req.TLS != nil {
 		// httptest.NewRequest sets TLS for an https target; serve such a request over TLS.
-		served = &testTLSConn{testConn: conn, state: *req.TLS}
+		state := *req.TLS
+		state.HandshakeComplete = true // a request arrives only after the handshake, whatever a hand-built state says
+		served = &testTLSConn{testConn: conn, state: state}
 	}
 
 	// Write raw http request
@@ -1559,7 +1621,7 @@ func (app *App) Test(req *http.Request, config ...TestConfig) (*http.Response, e
 	}
 	// prepare the server for the start
 	app.startupProcess()
-	app.hookHeaderReceived()
+	app.hookServer()
 
 	// Serve conn to server
 	channel := make(chan error, 1)
@@ -1733,7 +1795,7 @@ func (app *App) ErrorHandler(ctx Ctx, err error) error {
 	for _, prefix := range app.mountFields.appListKeys {
 		subApp := app.mountFields.appList[prefix]
 
-		if app.mountCoversPath(prefix, ctx.Path()) {
+		if app.mountCoversPath(prefix, ctx.getDetectionPath()) {
 			// Count slashes instead of splitting - more efficient
 			parts := mountDepth(prefix)
 			if mountedPrefixParts <= parts {
@@ -1781,7 +1843,7 @@ const (
 	getOnlyAllow = MethodGet + ", " + MethodHead
 
 	// unsupportedTransferCodingMarker precedes the quoted coding in fasthttp's
-	// error. The ErrUnsupportedTransferEncoding sentinel is not matched: it also
+	// error. The ErrUnsupportedTransferEncoding sentinel it wraps is not enough: it also
 	// covers HTTP/1.0 and repeated fields, which are framing errors and stay 400,
 	// and with Server.SecureErrorLogMessage it stands for every fault, the
 	// coding included, which then stays 400 as well.
@@ -1792,6 +1854,93 @@ const (
 // user for the fasthttp server configuration. It maps a set of fasthttp errors to fiber
 // errors before calling the application's error handler method.
 func (app *App) serverErrorHandler(fctx *fasthttp.RequestCtx, err error) {
+	// fasthttp reports a failed TLS handshake as the read error of a request that never arrived.
+	if state := fctx.TLSConnectionState(); state != nil && !state.HandshakeComplete {
+		return
+	}
+	// Only user code can keep or time out the context, so where none can run fctx is answered in place.
+	if app.answersInPlace(fctx) {
+		app.answerRefusedRequest(fctx, err)
+		return
+	}
+
+	// Bridge until fasthttp's ErrorHandler handles TimeoutError as its Handler does: it releases fctx without that
+	// handling and panics on one a handler timed out, so the chain runs on a RequestCtx of its own such a handler can keep.
+	rctx := new(fasthttp.RequestCtx)
+	rctx.Init2(fctx.Conn(), app.server.Logger, true)
+	rctx.SetRemoteAddr(fctx.RemoteAddr())
+	fctx.Request.CopyTo(&rctx.Request)
+	fctx.Response.CopyTo(&rctx.Response) // with the options the server set
+	app.answerRefusedRequest(rctx, err)
+
+	if timeoutResp := rctx.LastTimeoutErrorResponse(); timeoutResp != nil {
+		timeoutResp.CopyTo(&fctx.Response)
+		return
+	}
+	rctx.Response.CopyTo(&fctx.Response)
+	fctx.Response.ImmediateHeaderFlush = rctx.Response.ImmediateHeaderFlush
+	if rctx.Response.IsBodyStream() {
+		stream := &refusedStream{Reader: rctx.Response.BodyStream(), from: &rctx.Response.Header, to: &fctx.Response.Header}
+		fctx.Response.SetBodyStream(stream, rctx.Response.Header.ContentLength())
+		requesthold.Rebind(rctx, &fctx.Response)
+	}
+	// Only fctx is reset, which closes the request's io.Closer values and waits for a flushed handler.
+	rctx.VisitUserValuesAll(fctx.SetUserValue)
+}
+
+// refusedStream is the body stream of a refused request's answer, moved off the RequestCtx the chain ran on. An adapted
+// net/http handler sets its trailers on that one when the stream ends, so they are handed on to the response written.
+type refusedStream struct {
+	io.Reader
+	from, to *fasthttp.ResponseHeader
+}
+
+func (s *refusedStream) Read(p []byte) (int, error) {
+	n, err := s.Reader.Read(p)
+	if errors.Is(err, io.EOF) {
+		for _, key := range s.from.PeekTrailerKeys() {
+			s.to.DelBytes(key)
+			if s.to.AddTrailerBytes(key) != nil {
+				continue
+			}
+			for _, value := range s.from.PeekAll(string(key)) {
+				s.to.AddBytesV(string(key), value)
+			}
+		}
+	}
+	return n, err //nolint:wrapcheck // io.Reader passes io.EOF through as is
+}
+
+// Close and CloseWithError are each passed on to the stream that has it, as fasthttp calls both on a stream that does.
+func (s *refusedStream) Close() error {
+	if closer, ok := s.Reader.(io.Closer); ok {
+		return closer.Close() //nolint:wrapcheck // the stream's own error
+	}
+	return nil
+}
+
+func (s *refusedStream) CloseWithError(err error) error {
+	if closer, ok := s.Reader.(fasthttp.ReadCloserWithError); ok {
+		return closer.CloseWithError(err)
+	}
+	return nil
+}
+
+// answersInPlace reports whether no user code can run for a request the server refused: no app configures an
+// ErrorHandler, and its method has no routes or route handlers are skipped for it and the app has no Use handler.
+func (app *App) answersInPlace(fctx *fasthttp.RequestCtx) bool {
+	return (app.methodInt(utils.UnsafeString(fctx.Method())) == -1 || (!app.getOnlyRefuses(fctx) && !app.skip.hasUse)) &&
+		!app.hasCustomErrorHandler()
+}
+
+// getOnlyRefuses reports whether GETOnly refuses the method of the request.
+// Asked of the method, not ErrGetOnly, since a header error is reported first.
+func (app *App) getOnlyRefuses(fctx *fasthttp.RequestCtx) bool {
+	return app.server.GetOnly && !fctx.IsGet() && !fctx.IsHead()
+}
+
+// answerRefusedRequest runs the Use chain and the ErrorHandler for a request the server refused with err.
+func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 	// Acquire Ctx with fasthttp request from pool
 	c := app.AcquireCtx(fctx)
 	defer app.ReleaseCtx(c)
@@ -1827,12 +1976,11 @@ func (app *App) serverErrorHandler(fctx *fasthttp.RequestCtx, err error) {
 		err = ErrMethodNotAllowed
 		// A 405 must carry Allow (RFC 9110 §15.5.6).
 		c.Set(HeaderAllow, getOnlyAllow)
-	case errors.Is(err, fasthttp.ErrUnsupportedRequestMethod),
-		strings.HasPrefix(innermostMessage(err), "unsupported http request method"):
-		// The innermost error, not the whole text: the wrappers quote request
-		// bytes, so a malformed trailer could otherwise pick its own status.
-		err = ErrNotImplemented
-	case strings.HasPrefix(innermostMessage(err), unsupportedTransferCodingMarker):
+	case errors.Is(err, fasthttp.ErrUnsupportedRequestMethod):
+		// A method that is not a token makes the request line malformed (RFC 9112 §3).
+		// The parser's message quotes the request, so the answer leaves it out.
+		err = ErrBadRequest
+	case hasMessagePrefix(err, unsupportedTransferCodingMarker):
 		// An unknown transfer coding is a 501, not a 400 (RFC 9112 §6.1).
 		err = ErrNotImplemented
 	case errors.As(err, &timeoutErr) && timeoutErr.Timeout(),
@@ -1850,15 +1998,15 @@ func (app *App) serverErrorHandler(fctx *fasthttp.RequestCtx, err error) {
 		c.Status(fiberErr.Code)
 	}
 
+	// Route handlers never run for a refused request, also not when the ErrorHandler restarts routing.
+	c.setSkipNonUseRoutes(true)
 	// A method GETOnly refuses is not replayed: a Use handler that ends the chain would carry it out.
-	// Asked of the method, not ErrGetOnly, since a header error is reported first.
-	methodRefused := app.server.GetOnly && !fctx.IsGet() && !fctx.IsHead()
-	if !methodRefused && c.getMethodInt() != -1 {
-		c.setSkipNonUseRoutes(true)
-		defer c.setSkipNonUseRoutes(false)
-		// The route never runs, so what the chain leaves is no response for the URL.
+	methodRefused := app.getOnlyRefuses(fctx)
+	// The trailers are dropped as the request handlers drop them, or a header the chain sets is filed with them.
+	if !methodRefused && c.getMethodInt() != -1 && dropTrailers(&fctx.Request) {
+		// What the chain leaves is no response for the URL. The mark stays until the reset, which waits
+		// for a flushed net/http handler that still reads the user values.
 		errorreplay.Mark(fctx)
-		defer errorreplay.Unmark(fctx)
 
 		var nextErr error
 		if d, isDefault := c.(*DefaultCtx); isDefault {
@@ -1869,6 +2017,9 @@ func (app *App) serverErrorHandler(fctx *fasthttp.RequestCtx, err error) {
 
 		if nextErr != nil && !errors.Is(nextErr, ErrNotFound) && !errors.Is(nextErr, ErrMethodNotAllowed) {
 			log.Errorf("serverErrorHandler: middleware traversal failed: %v", nextErr)
+		}
+		if fctx.LastTimeoutErrorResponse() != nil {
+			return // the handler that timed out may still write the response
 		}
 		// Route guards were skipped too: drop the chain's body, which an ErrorHandler calling SendStatus would send.
 		fctx.Response.ResetBody()
@@ -1881,16 +2032,15 @@ func (app *App) serverErrorHandler(fctx *fasthttp.RequestCtx, err error) {
 	}
 }
 
-// innermostMessage returns the text of the error err wraps last, which fasthttp
-// starts with its own words before any bytes of the request it quotes.
-func innermostMessage(err error) string {
-	for {
-		inner := errors.Unwrap(err)
-		if inner == nil {
-			return err.Error()
+// hasMessagePrefix reports whether an error in err's chain starts with prefix.
+// fasthttp starts each text with its own words, so the request bytes it quotes can't match.
+func hasMessagePrefix(err error, prefix string) bool {
+	for ; err != nil; err = errors.Unwrap(err) {
+		if strings.HasPrefix(err.Error(), prefix) {
+			return true
 		}
-		err = inner
 	}
+	return false
 }
 
 // startupProcess Is the method which executes all the necessary processes just before the start of the server.
@@ -1917,14 +2067,14 @@ func (app *App) startupProcess() {
 // hookConnState makes the server report new and closed connections to the TLS
 // handler, keeping a user ConnState callback. A connection is reported new
 // while it can still say what it wraps, which is what lets its record be found
-// again at close. Idempotent; the caller holds app.mutex.
+// again at close. A callback set since is wrapped in turn, or it would replace
+// the hook for good; the hook itself is left alone. The caller holds app.mutex.
 func (app *App) hookConnState() {
-	if app.connStateHooked || app.server == nil {
+	if app.server == nil || sameConnStateFunc(app.server.ConnState, app.connStateHook) {
 		return
 	}
-	app.connStateHooked = true
 	user := app.server.ConnState
-	app.server.ConnState = func(conn net.Conn, state fasthttp.ConnState) {
+	app.connStateHook = func(conn net.Conn, state fasthttp.ConnState) {
 		// StateHijacked is terminal too: fasthttp never reports StateClosed after
 		// it, so a hijacked connection (every WebSocket upgrade) would strand its
 		// record.
@@ -1944,6 +2094,17 @@ func (app *App) hookConnState() {
 			user(conn, state)
 		}
 	}
+	app.server.ConnState = app.connStateHook
+}
+
+// hookServer runs right before serving, after the OnListen hooks and BeforeServeFunc
+// that startupProcess precedes, so a callback they assign is wrapped too.
+func (app *App) hookServer() {
+	app.mutex.Lock()
+	app.hookConnState()
+	app.mutex.Unlock()
+
+	app.hookHeaderReceived()
 }
 
 // hookHeaderReceived makes the server close the connection after a request that

@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	utils "github.com/gofiber/utils/v2"
 )
@@ -41,7 +42,8 @@ type Encoder struct {
 	// the plan if it changed, so a build racing a reconfiguration cannot
 	// re-insert a stale plan after the clear.
 	encGen atomic.Uint64
-	// encSlots is a direct-mapped cache in front of encCache, indexed like cache.slots.
+	// encSlots is a cache in front of encCache in which a type takes one of two
+	// slots, indexed like cache.slots.
 	encSlots [typeCacheSlots]atomic.Pointer[encPlan]
 }
 
@@ -50,7 +52,9 @@ type Encoder struct {
 // any Encode starting after a reconfiguration returns observes the new
 // configuration even if a racing build stored a stale plan after the clear.
 type encPlan struct {
-	typ    reflect.Type
+	typ reflect.Type
+	// addr is typeAddr(typ), compared in one word by a lookup, as for cacheEntry.
+	addr   uintptr
 	fields []encField
 	gen    uint64
 	// scratch is how many values encode can put in its shared scratch array.
@@ -102,6 +106,8 @@ func NewEncoder() *Encoder {
 // Encode encodes a struct into map[string][]string.
 //
 // Intended for use with url.Values.
+//
+// A pointer cycle ends Encode with an error, with dst partly filled.
 func (e *Encoder) Encode(src any, dst map[string][]string) (err error) {
 	if dst == nil {
 		return errNilDst
@@ -121,7 +127,8 @@ func (e *Encoder) Encode(src any, dst map[string][]string) (err error) {
 
 	v := reflect.ValueOf(src)
 
-	return e.encode(v, dst)
+	var st encodeState
+	return e.encode(v, dst, &st)
 }
 
 // RegisterEncoder registers a converter for encoding a custom type.
@@ -155,16 +162,22 @@ func (e *Encoder) resetPlans() {
 // build racing a reconfiguration from inserting a stale plan.
 func (e *Encoder) structInfo(t reflect.Type) *encPlan {
 	gen := e.encGen.Load()
-	slot := &e.encSlots[typeSlot(t)]
+	addr := typeAddr(t)
+	slot := &e.encSlots[addrSlot(addr)]
 	cur := slot.Load()
-	if cur != nil && cur.typ == t && cur.gen == gen {
+	if cur != nil && cur.addr == addr && cur.gen == gen {
 		return cur
+	}
+	slot2 := &e.encSlots[addrSlot2(addr)]
+	cur2 := slot2.Load()
+	if cur2 != nil && cur2.addr == addr && cur2.gen == gen {
+		return cur2
 	}
 	if cached, ok := e.encCache.Load(t); ok {
 		// Ignore plans built under an older configuration; fall through and
 		// rebuild (the fresh plan overwrites the stale entry).
 		if p := cached.(*encPlan); p.gen == gen {
-			claimPlanSlot(slot, cur, p)
+			claimPlanSlot(slot, cur, slot2, cur2, p)
 			return p
 		}
 	}
@@ -207,6 +220,7 @@ func (e *Encoder) structInfo(t reflect.Type) *encPlan {
 	e.cache.l.RUnlock()
 	p := &encPlan{
 		typ:       t,
+		addr:      addr,
 		fields:    fields,
 		gen:       gen,
 		scratch:   scratchValues(fields),
@@ -218,15 +232,19 @@ func (e *Encoder) structInfo(t reflect.Type) *encPlan {
 	// ever being served.
 	if e.encGen.Load() == gen {
 		e.encCache.Store(t, p)
-		claimPlanSlot(slot, cur, p)
+		claimPlanSlot(slot, cur, slot2, cur2, p)
 	}
 	return p
 }
 
-// claimPlanSlot keeps another type's live plan in slot, so types sharing it don't evict each other.
-func claimPlanSlot(slot *atomic.Pointer[encPlan], cur, p *encPlan) {
+// claimPlanSlot stores p in slot unless cur, what it held, is another type's
+// live plan, and then in slot2 unless cur2 is too, as claimSlot does, so types
+// sharing a slot don't evict each other and a type racing itself takes one.
+func claimPlanSlot(slot *atomic.Pointer[encPlan], cur *encPlan, slot2 *atomic.Pointer[encPlan], cur2, p *encPlan) {
 	if cur == nil || cur.gen < p.gen {
 		slot.CompareAndSwap(cur, p)
+	} else if cur2 == nil || cur2.gen < p.gen {
+		slot2.CompareAndSwap(cur2, p)
 	}
 }
 
@@ -319,7 +337,46 @@ func isZero(v reflect.Value) bool {
 	return v.IsZero()
 }
 
-func (e *Encoder) encode(v reflect.Value, dst map[string][]string) error {
+// cycleError ends Encode by a panic, so the loop over fields does not collect it and go on.
+type cycleError struct {
+	via reflect.Type // the type of the pointer
+}
+
+func (e *cycleError) Error() string {
+	return "schema: encountered a cycle via " + e.via.String()
+}
+
+// startDetectingCyclesAfter is how many struct pointers deep encode goes
+// before it looks for a cycle, as in encoding/json.
+const startDetectingCyclesAfter = 1000
+
+// encodeState tracks the struct pointers encode is inside of.
+type encodeState struct {
+	seen  map[seenPtr]struct{}
+	depth int
+}
+
+// seenPtr tells a struct from its first field, which share an address.
+type seenPtr struct {
+	p unsafe.Pointer
+	t reflect.Type
+}
+
+// enter records ptr, a struct pointer followed past the depth where cycles are
+// looked for, and returns the key to delete on leaving it.
+func (st *encodeState) enter(ptr reflect.Value) seenPtr {
+	key := seenPtr{ptr.UnsafePointer(), ptr.Type()}
+	if _, ok := st.seen[key]; ok {
+		panic(&cycleError{via: ptr.Type()})
+	}
+	if st.seen == nil {
+		st.seen = map[seenPtr]struct{}{}
+	}
+	st.seen[key] = struct{}{}
+	return key
+}
+
+func (e *Encoder) encode(v reflect.Value, dst map[string][]string, st *encodeState) error {
 	if v.Kind() == reflect.Pointer {
 		v = v.Elem()
 	}
@@ -370,7 +427,15 @@ func (e *Encoder) encode(v reflect.Value, dst map[string][]string) error {
 
 		// Encode struct pointer types if the field is a valid pointer and a struct.
 		if f.recurseStructPtr && !fieldValue.IsNil() {
-			if err := e.encode(fieldValue.Elem(), dst); err != nil {
+			var entered seenPtr // the field can change while encode is below it
+			if st.depth++; st.depth > startDetectingCyclesAfter {
+				entered = st.enter(fieldValue)
+			}
+			err := e.encode(fieldValue.Elem(), dst, st)
+			if st.depth--; st.depth >= startDetectingCyclesAfter {
+				delete(st.seen, entered)
+			}
+			if err != nil {
 				errs = setError(errs, fieldValue.Elem().Type().String(), err)
 			}
 			continue
@@ -395,7 +460,7 @@ func (e *Encoder) encode(v reflect.Value, dst map[string][]string) error {
 		}
 
 		if f.isStruct {
-			if err := e.encode(fieldValue, dst); err != nil {
+			if err := e.encode(fieldValue, dst, st); err != nil {
 				errs = setError(errs, fieldValue.Type().String(), err)
 			}
 			continue
