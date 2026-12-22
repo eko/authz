@@ -11,6 +11,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -226,12 +228,13 @@ func (h *header) ResetConnectionClose() {
 
 // ConnectionUpgrade returns true if 'Connection: Upgrade' header is set.
 func (h *ResponseHeader) ConnectionUpgrade() bool {
-	return !h.ConnectionClose() && hasHeaderValue(h.Peek(HeaderConnection), strUpgrade)
+	return !h.ConnectionClose() && hasConnectionValue(h.h, strUpgrade)
 }
 
 // ConnectionUpgrade returns true if 'Connection: Upgrade' header is set.
 func (h *RequestHeader) ConnectionUpgrade() bool {
-	return !h.ConnectionClose() && hasHeaderValue(h.Peek(HeaderConnection), strUpgrade)
+	// With DisableSpecialHeader 'close' stays in h.h and doesn't set the close flag.
+	return !h.ConnectionClose() && !hasConnectionValue(h.h, strClose) && hasConnectionValue(h.h, strUpgrade)
 }
 
 // PeekCookie is able to returns cookie by a given key from response.
@@ -549,32 +552,173 @@ func (h *RequestHeader) SetContentEncodingBytes(contentEncoding []byte) {
 
 // SetMultipartFormBoundary sets the following Content-Type:
 // 'multipart/form-data; boundary=...'
-// where ... is substituted by the given boundary.
+// where ... is substituted by the given boundary, in quotes if it holds
+// a character that a token can't, such as ':' or '='.
 func (h *RequestHeader) SetMultipartFormBoundary(boundary string) {
-	b := h.bufV[:0]
-	b = append(b, strMultipartFormData...)
-	b = append(b, ';', ' ')
-	b = append(b, strBoundary...)
-	b = append(b, '=')
-	b = append(b, boundary...)
-	h.bufV = b
-
-	h.SetContentTypeBytes(h.bufV)
+	h.SetMultipartFormBoundaryBytes(s2b(boundary))
 }
 
 // SetMultipartFormBoundaryBytes sets the following Content-Type:
 // 'multipart/form-data; boundary=...'
-// where ... is substituted by the given boundary.
+// where ... is substituted by the given boundary, in quotes if it holds
+// a character that a token can't, such as ':' or '='.
 func (h *RequestHeader) SetMultipartFormBoundaryBytes(boundary []byte) {
 	b := h.bufV[:0]
 	b = append(b, strMultipartFormData...)
 	b = append(b, ';', ' ')
 	b = append(b, strBoundary...)
 	b = append(b, '=')
-	b = append(b, boundary...)
+	b = appendTokenOrQuotedString(b, boundary)
 	h.bufV = b
 
 	h.SetContentTypeBytes(h.bufV)
+}
+
+// parseQuotedString returns the content of a quoted-string, b being its bytes
+// after the opening quote, and the number of bytes of b it takes up, its
+// closing quote included. It returns nil and 0 if the closing quote is
+// missing, and also if a backslash is followed by a byte that is not a
+// tspecial: RFC 9110, section 5.6.4 has a recipient replace every quoted-pair
+// by the byte it escapes, while mime.ParseMediaType and net/http keep the
+// backslash of such a pair for MSIE. The two readings differ, and a boundary
+// can't hold a backslash anyway (RFC 2046, section 5.1.1), so neither is
+// taken. The content is a slice of b unless a quoted-pair was decoded.
+func parseQuotedString(b []byte) (content []byte, n int) {
+	// Find the closing quote first, so that the copy made for the quoted-pairs
+	// is as long as the quoted-string and not as the rest of b: a header with
+	// many such parameters would otherwise make the bytes allocated grow with
+	// the square of its length.
+	end, pairs := -1, 0
+	for i := 0; i < len(b) && end < 0; i++ {
+		switch c := b[i]; {
+		case c == '"':
+			end = i
+		case c == '\\' && i+1 < len(b):
+			if !isTSpecial(b[i+1]) {
+				return nil, 0
+			}
+			pairs++
+			i++
+		}
+	}
+	switch {
+	case end < 0:
+		return nil, 0
+	case pairs == 0:
+		return b[:end], end + 1
+	}
+
+	dst := make([]byte, 0, end-pairs)
+	for i := 0; i < end; i++ {
+		if b[i] == '\\' {
+			i++
+		}
+		dst = append(dst, b[i])
+	}
+	return dst, end + 1
+}
+
+// isTSpecial reports whether c is a tspecial (RFC 2045, section 5.1), a byte
+// that a parameter value has to be quoted to hold.
+func isTSpecial(c byte) bool {
+	switch c {
+	case '(', ')', '<', '>', '@', ',', ';', ':', '\\', '"', '/', '[', ']', '?', '=':
+		return true
+	}
+	return false
+}
+
+// multipartFormBoundaryValue reads the value of a boundary parameter from the
+// start of v: a quoted-string, whatever is inside it, or else everything up to
+// the next ';'. It returns the value, nil if there is none to take, and what
+// follows it.
+//
+// Nothing is taken when a receiver that follows net/http could read another
+// value. RFC 9110, section 5.6.6 allows no whitespace around the '=', and
+// mime.ParseMediaType and net/http skip any, so a value that starts with
+// whitespace is not read: boundary= "abc" is the boundary abc there. They trim
+// the Unicode spaces around an unquoted value too, which are not ASCII bytes,
+// so an unquoted value that starts or ends with one is not read either.
+func multipartFormBoundaryValue(v []byte) (value, rest []byte) {
+	if len(v) > 0 && (v[0] == ' ' || v[0] == '\t') {
+		return nil, nil
+	}
+	if len(v) > 0 && v[0] == '"' {
+		s, n := parseQuotedString(v[1:])
+		if s == nil {
+			return nil, nil
+		}
+		// net/http rejects the header when anything but whitespace
+		// follows the closing quote, as in boundary="abc"def.
+		rest = v[1+n:]
+		if r := trim(rest); len(r) > 0 && r[0] != ';' {
+			return nil, nil
+		}
+		return s, rest
+	}
+	n := len(v)
+	if i := bytes.IndexByte(v, ';'); i >= 0 {
+		n = i
+	}
+	value = trimTrailingSpace(v[:n])
+	// A token holds no whitespace: net/http rejects boundary=abc def.
+	if bytes.ContainsAny(value, " \t") || startsWithUnicodeSpace(value) || endsWithUnicodeSpace(value) {
+		return nil, nil
+	}
+	return value, v[n:]
+}
+
+// isRFC2231BoundaryName reports whether a parameter name that starts with
+// "boundary*" is boundary*, boundary*0 or boundary*0*, rest being what follows
+// that prefix. Those are the names mime.ParseMediaType decodes as the boundary.
+func isRFC2231BoundaryName(rest []byte) bool {
+	if len(rest) > 0 && rest[0] == '0' {
+		rest = rest[1:]
+		if len(rest) > 0 && rest[0] == '*' {
+			rest = rest[1:]
+		}
+	}
+	// The name ends at the first byte that a token can't hold.
+	return len(rest) == 0 || rest[0] <= ' ' || rest[0] >= 0x7f || isTSpecial(rest[0])
+}
+
+// startsWithUnicodeSpace reports whether v starts with a Unicode space, such
+// as the no-break space.
+func startsWithUnicodeSpace(v []byte) bool {
+	r, _ := utf8.DecodeRune(v)
+	return unicode.IsSpace(r)
+}
+
+// endsWithUnicodeSpace reports whether v ends with a Unicode space.
+func endsWithUnicodeSpace(v []byte) bool {
+	r, _ := utf8.DecodeLastRune(v)
+	return unicode.IsSpace(r)
+}
+
+// appendTokenOrQuotedString appends v to dst as it is if it is a token, and as
+// a quoted-string if it is empty or holds a byte a token can't (RFC 9110,
+// sections 5.6.2 and 5.6.4).
+func appendTokenOrQuotedString(dst, v []byte) []byte {
+	// A token has at least one byte.
+	quote := len(v) == 0
+	for _, c := range v {
+		if !validHeaderFieldByte(c) {
+			quote = true
+			break
+		}
+	}
+	if !quote {
+		return append(dst, v...)
+	}
+
+	dst = append(dst, '"')
+	for _, c := range v {
+		if c == '"' || c == '\\' {
+			dst = append(dst, '\\')
+		}
+		dst = append(dst, c)
+	}
+	return append(dst, '"')
 }
 
 // SetTrailer sets header Trailer value for chunked response
@@ -654,8 +798,8 @@ type dedicated struct {
 	set   *bool
 }
 
-// setTrailerBytes replaces the announced set. Names it drops return to the
-// header section, names it keeps stay put, names it adds take their values
+// setTrailerBytes replaces the announced set. Local values of dropped names return
+// to the header section, names it keeps stay put, names it adds take their values
 // along. d is the header with dedicated storage that may be announced.
 // trailer may alias bufV, so only bufK serves as scratch here.
 func (h *header) setTrailerBytes(trailer []byte, d dedicated) error {
@@ -700,7 +844,7 @@ func (h *RequestHeader) dropRedirectBodyHeaders() {
 	h.contentLength = 0
 	h.contentLengthBytes = h.contentLengthBytes[:0]
 	h.contentType = h.contentType[:0]
-	// Del(HeaderTrailer) would move trailer values into the header section.
+	// Del(HeaderTrailer) would move local trailer values into the header section.
 	h.trailer = h.trailer[:0]
 	h.trailerH = h.trailerH[:0]
 
@@ -722,10 +866,13 @@ fields:
 	h.h = h.h[:n]
 }
 
-// unannounceTrailers forgets the announced set. Values already in the trailer
+// unannounceTrailers forgets the announced set. Local values in the trailer
 // section return to the header section, as before they were announced.
 func (h *header) unannounceTrailers() {
 	for i := range h.trailerH {
+		if h.trailerH[i].receivedTrailer {
+			continue
+		}
 		h.h = appendArgBytes(h.h, h.trailerH[i].key, h.trailerH[i].value, h.trailerH[i].noValue)
 	}
 	h.trailerH = h.trailerH[:0]
@@ -744,7 +891,7 @@ func (h *header) migrateTrailer(d dedicated) {
 	*d.set = false
 }
 
-// restoreTrailer returns a special header's first trailer-section value to
+// restoreTrailer returns a special header's first local trailer value to
 // its own storage, if that is free, before the announcement that put it there
 // is dropped. Any other value, and all of them behind an upfront one, join
 // the header section like any other trailer.
@@ -753,7 +900,7 @@ func (h *header) restoreTrailer(d dedicated) {
 		return
 	}
 	for i := range h.trailerH {
-		if bytes.Equal(h.trailerH[i].key, d.key) {
+		if !h.trailerH[i].receivedTrailer && bytes.Equal(h.trailerH[i].key, d.key) {
 			// The header block leaves out an empty dedicated value; such a
 			// value stays an ordinary header, and so do those behind it.
 			if len(h.trailerH[i].value) != 0 {
@@ -771,7 +918,7 @@ func (h *header) trailerValue(key []byte) []byte {
 	if !h.isTrailerKey(key) {
 		return nil
 	}
-	return peekArgBytes(h.trailerH, key)
+	return h.peekHeaderTrailer(key)
 }
 
 // peekSections returns key's first value, from the header section before the
@@ -782,7 +929,29 @@ func (h *header) peekSections(key []byte) []byte {
 			return h.h[i].value
 		}
 	}
-	return peekArgBytes(h.trailerH, key)
+	return h.peekHeaderTrailer(key)
+}
+
+// peekHeaderTrailer returns the first trailer value for key, skipping
+// received request trailers.
+func (h *header) peekHeaderTrailer(key []byte) []byte {
+	for i := range h.trailerH {
+		kv := &h.trailerH[i]
+		if !kv.receivedTrailer && bytes.Equal(kv.key, key) {
+			return kv.value
+		}
+	}
+	return nil
+}
+
+// appendLocalTrailers appends locally set trailer values for key to h.mulHeader.
+func (h *RequestHeader) appendLocalTrailers(key []byte) {
+	for i := range h.trailerH {
+		kv := &h.trailerH[i]
+		if !kv.receivedTrailer && bytes.Equal(kv.key, key) {
+			h.mulHeader = append(h.mulHeader, kv.value)
+		}
+	}
 }
 
 // addParsedTrailers records the names of a parsed Trailer field; repeated
@@ -829,6 +998,7 @@ var (
 	ErrReadingResponseHeaders        = errors.New("fasthttp: error when reading response headers")
 	ErrReadingResponseTrailer        = errors.New("fasthttp: error when reading response trailer")
 	ErrResponseFirstLineMissingSpace = errors.New("fasthttp: cannot find whitespace in the first line of response")
+	ErrRequestFirstLineMissingSpace  = errors.New("fasthttp: cannot find whitespace in the first line of request")
 	ErrUnexpectedStatusCodeChar      = errors.New("fasthttp: unexpected char at the end of status code")
 	ErrMissingRequestMethod          = errors.New("fasthttp: cannot find http request method")
 	ErrUnsupportedRequestMethod      = errors.New("fasthttp: unsupported http request method")
@@ -839,6 +1009,18 @@ var (
 	ErrNonNumericChars               = errors.New("fasthttp: non-numeric chars found")
 	ErrNeedMore                      = errors.New("fasthttp: need more data: cannot find trailing lf")
 	ErrSmallReadBuffer               = errors.New("fasthttp: small read buffer. increase readbuffersize")
+)
+
+// errUnsupportedHTTPVersion is returned in secure mode when the first
+// line carries an unknown HTTP version, without quoting its bytes.
+var errUnsupportedHTTPVersion = errors.New("unsupported http version")
+
+// Secure mode returns these bare, since malformed keys and values can
+// contain credentials.
+var (
+	errInvalidHeaderKey    = errors.New("invalid header key")
+	errInvalidHeaderValue  = errors.New("invalid header value")
+	errInvalidTrailerValue = errors.New("invalid trailer value")
 )
 
 // classifiedError is a header error with a detailed message that errors.Is
@@ -997,14 +1179,15 @@ func delArgAt(args []argsKV, i int) []argsKV {
 	return args[:n]
 }
 
-// moveArgs moves every value stored under key from src to dst, keeping order.
+// moveArgs moves values under key in order. Dropping an announcement
+// discards received request trailers instead of promoting them to headers.
 func moveArgs(src, dst []argsKV, key []byte) ([]argsKV, []argsKV) {
 	for i := range src {
-		if bytes.Equal(src[i].key, key) {
+		if !src[i].receivedTrailer && bytes.Equal(src[i].key, key) {
 			dst = appendArgBytes(dst, src[i].key, src[i].value, src[i].noValue)
 		}
 	}
-	return delAllArgsStable(src, b2s(key)), dst
+	return delAllArgs(src, b2s(key)), dst
 }
 
 func isValidTrailerKey(key []byte) bool {
@@ -1127,6 +1310,21 @@ func VisitHeaderParams(b []byte, f func(key, value []byte) bool) {
 
 // MultipartFormBoundary returns boundary part
 // from 'multipart/form-data; boundary=...' Content-Type.
+//
+// A quoted boundary may contain ';' and ends at its closing quote. It is
+// returned without the quotes and with its quoted-pairs decoded, so that
+// boundary="foo\:bar" gives foo:bar, and nil is returned if the closing quote
+// is missing.
+//
+// nil is returned too when a receiver that follows net/http could read another
+// boundary, or none: with a parameter such as boundary* or boundary*0, which
+// net/http decodes and takes over boundary=, with two boundary parameters that
+// differ, which it rejects, with whitespace around the '=', or a space that is
+// not an ASCII one, such as the no-break space, before a parameter name or after
+// an unquoted value, which it skips although RFC 9110, section 5.6.6 allows
+// none of it, and with a backslash that escapes a byte that is not a tspecial,
+// which it keeps and the RFC doesn't. The body is then kept as it is, for that
+// receiver to read.
 func (h *RequestHeader) MultipartFormBoundary() []byte {
 	b := h.ContentType()
 	if !caseInsensitiveHasPrefix(b, strMultipartFormData) {
@@ -1140,48 +1338,79 @@ func (h *RequestHeader) MultipartFormBoundary() []byte {
 		return nil
 	}
 
-	var n int
+	var boundary []byte
 	for len(b) > 0 {
-		n++
-		for len(b) > n && (b[n] == ' ' || b[n] == '\t') {
+		// b starts at the ';' before a parameter.
+		n := 1
+		for n < len(b) && (b[n] == ' ' || b[n] == '\t') {
 			n++
 		}
 		b = b[n:]
-		if !caseInsensitiveHasPrefix(b, strBoundary) {
-			// Skip to the ';' ending this parameter, stepping over quoted
-			// strings, since a ';' inside one doesn't end the parameter.
-			n = 0
-			for n < len(b) && b[n] != ';' {
-				if b[n] == '"' {
-					for n++; n < len(b) && b[n] != '"'; n++ {
-						if b[n] == '\\' {
-							n++
-						}
-					}
-				}
-				n++
-			}
-			if n >= len(b) {
-				return nil
-			}
-			continue
-		}
 
-		b = b[len(strBoundary):]
-		if len(b) == 0 || b[0] != '=' {
+		// net/http trims the Unicode spaces before a parameter name too, and
+		// would read boundary* or boundary behind one, which are not
+		// recognized here.
+		if startsWithUnicodeSpace(b) {
 			return nil
 		}
-		b = b[1:]
-		if n = bytes.IndexByte(b, ';'); n >= 0 {
-			b = b[:n]
+
+		// Only a parameter named boundary is the boundary: boundary2=1 is
+		// skipped like any other parameter. boundary*, boundary*0 and
+		// boundary*0* are the extended form and the first continuation of
+		// RFC 2231, which mime.ParseMediaType decodes and takes over
+		// boundary=, as net/http did before Go 1.26.12 and 1.27.5; since
+		// then it ignores them and reads boundary=. Receivers disagree, so
+		// fasthttp returns no boundary rather than one some of them wouldn't
+		// use. Any other name that starts with boundary* is another
+		// parameter for all of them.
+		if caseInsensitiveHasPrefix(b, strBoundary) && len(b) > len(strBoundary) {
+			switch c := b[len(strBoundary)]; {
+			case c == '*':
+				if isRFC2231BoundaryName(b[len(strBoundary)+1:]) {
+					return nil
+				}
+			case c == ' ' || c == '\t' || startsWithUnicodeSpace(b[len(strBoundary):]):
+				// net/http skips whitespace before the '=' too, and would
+				// read this boundary.
+				return nil
+			case c == '=':
+				var value []byte
+				value, b = multipartFormBoundaryValue(b[len(strBoundary)+1:])
+				if value == nil {
+					return nil
+				}
+				// Two boundary parameters are the boundary when they
+				// agree; net/http rejects the header when they don't.
+				if boundary != nil && !bytes.Equal(boundary, value) {
+					return nil
+				}
+				boundary = value
+			}
 		}
-		b = trimTrailingSpace(b)
-		if len(b) > 1 && b[0] == '"' && b[len(b)-1] == '"' {
-			b = b[1 : len(b)-1]
+
+		// Skip to the ';' ending this parameter, stepping over quoted
+		// strings, since a ';' inside one doesn't end the parameter.
+		n = 0
+		for n < len(b) && b[n] != ';' {
+			if b[n] == '"' {
+				for n++; n < len(b) && b[n] != '"'; n++ {
+					if b[n] == '\\' {
+						n++
+					}
+				}
+				if n >= len(b) {
+					// The quoted string is never closed.
+					return nil
+				}
+			}
+			n++
 		}
-		return b
+		if n >= len(b) {
+			break
+		}
+		b = b[n:]
 	}
-	return nil
+	return boundary
 }
 
 // Host returns Host header value.
@@ -1203,6 +1432,8 @@ func (h *RequestHeader) SetHostBytes(host []byte) {
 }
 
 // UserAgent returns User-Agent header value.
+//
+// A received User-Agent trailer is not returned; use PeekTrailer for it.
 func (h *RequestHeader) UserAgent() []byte {
 	if h.disableSpecialHeader {
 		return h.peekSections(strUserAgent)
@@ -1231,6 +1462,8 @@ func (h *RequestHeader) SetUserAgentBytes(userAgent []byte) {
 }
 
 // Referer returns Referer header value.
+//
+// A received Referer trailer is not returned; use PeekTrailer for it.
 func (h *RequestHeader) Referer() []byte {
 	return h.peekSections(strReferer)
 }
@@ -1376,7 +1609,7 @@ func (h *RequestHeader) HasAcceptEncoding(acceptEncoding string) bool {
 }
 
 // HasAcceptEncodingBytes returns true if the header contains
-// the given Accept-Encoding value.
+// the given Accept-Encoding value. A received trailer is not consulted.
 //
 // Parameters after the coding, such as a quality value, are ignored,
 // except that a coding with a quality value of 0 is not acceptable.
@@ -1393,7 +1626,7 @@ func (h *RequestHeader) HasAcceptEncodingBytes(acceptEncoding []byte) bool {
 		}
 		found = true
 	}
-	return !found && hasAcceptEncodingValue(peekArgBytes(h.trailerH, strAcceptEncoding), acceptEncoding)
+	return !found && hasAcceptEncodingValue(h.peekHeaderTrailer(strAcceptEncoding), acceptEncoding)
 }
 
 // hasAcceptEncodingValue reports whether the Accept-Encoding field value b
@@ -1422,6 +1655,8 @@ func hasAcceptEncodingValue(b, acceptEncoding []byte) bool {
 
 // hasZeroQualityValue reports whether the given Accept-Encoding member
 // parameters contain a q=0 weight, which marks the coding as not acceptable.
+// A weight ParseQvalue rejects (for example "q=00") is ignored, so the
+// coding stays acceptable.
 func hasZeroQualityValue(params []byte) bool {
 	for len(params) > 0 {
 		var param []byte
@@ -1430,15 +1665,11 @@ func hasZeroQualityValue(params []byte) bool {
 		if len(param) < 2 || param[0]|0x20 != 'q' || param[1] != '=' {
 			continue
 		}
-		qvalue := param[2:]
-		if len(qvalue) == 0 || qvalue[0] != '0' {
+		q, err := ParseQvalue(param[2:])
+		if err != nil {
 			return false
 		}
-		qvalue = qvalue[1:]
-		if len(qvalue) > 0 && qvalue[0] == '.' {
-			qvalue = qvalue[1:]
-		}
-		return len(qvalue) <= 3 && len(bytes.Trim(qvalue, "0")) == 0
+		return q == 0
 	}
 	return false
 }
@@ -1638,6 +1869,23 @@ func (h *ResponseHeader) CopyTo(dst *ResponseHeader) {
 	dst.serverDefaultLine = h.serverDefaultLine
 }
 
+// Swap swaps the contents of h and other, settings included, without
+// copying them.
+//
+// Values obtained from h before the call keep pointing to the buffers
+// that other owns after it, and vice versa.
+func (h *ResponseHeader) Swap(other *ResponseHeader) {
+	// Field by field: assigning the whole value would copy noCopy.
+	h.header, other.header = other.header, h.header
+	h.statusMessage, other.statusMessage = other.statusMessage, h.statusMessage
+	h.contentEncoding, other.contentEncoding = other.contentEncoding, h.contentEncoding
+	h.server, other.server = other.server, h.server
+	h.serverDefaultLine, other.serverDefaultLine = other.serverDefaultLine, h.serverDefaultLine
+	h.statusCode, other.statusCode = other.statusCode, h.statusCode
+	h.noDefaultDate, other.noDefaultDate = other.noDefaultDate, h.noDefaultDate
+	h.serverSet, other.serverSet = other.serverSet, h.serverSet
+}
+
 // CopyTo copies all the headers to dst.
 func (h *RequestHeader) CopyTo(dst *RequestHeader) {
 	dst.Reset()
@@ -1651,6 +1899,24 @@ func (h *RequestHeader) CopyTo(dst *RequestHeader) {
 	dst.userAgentSet = h.userAgentSet
 	dst.cookiesCollected = h.cookiesCollected
 	dst.rawHeaders = append(dst.rawHeaders, h.rawHeaders...)
+}
+
+// Swap swaps the contents of h and other, settings included, without
+// copying them.
+//
+// Values obtained from h before the call keep pointing to the buffers
+// that other owns after it, and vice versa.
+func (h *RequestHeader) Swap(other *RequestHeader) {
+	// Field by field: assigning the whole value would copy noCopy.
+	h.header, other.header = other.header, h.header
+	h.method, other.method = other.method, h.method
+	h.requestURI, other.requestURI = other.requestURI, h.requestURI
+	h.host, other.host = other.host, h.host
+	h.userAgent, other.userAgent = other.userAgent, h.userAgent
+	h.rawHeaders, other.rawHeaders = other.rawHeaders, h.rawHeaders
+	h.disableSpecialHeader, other.disableSpecialHeader = other.disableSpecialHeader, h.disableSpecialHeader
+	h.cookiesCollected, other.cookiesCollected = other.cookiesCollected, h.cookiesCollected
+	h.userAgentSet, other.userAgentSet = other.userAgentSet, h.userAgentSet
 }
 
 // All returns an iterator over key-value pairs in h.
@@ -1694,7 +1960,7 @@ func (h *ResponseHeader) All() iter.Seq2[[]byte, []byte] {
 			}
 		}
 
-		if h.ConnectionClose() && !hasConnectionCloseValue(h.h) && !yield(strConnection, strClose) {
+		if h.ConnectionClose() && !hasConnectionValue(h.h, strClose) && !yield(strConnection, strClose) {
 			return
 		}
 	}
@@ -1852,7 +2118,7 @@ func (h *RequestHeader) All() iter.Seq2[[]byte, []byte] {
 				return
 			}
 		}
-		if h.ConnectionClose() && !hasConnectionCloseValue(h.h) && !yield(strConnection, strClose) {
+		if h.ConnectionClose() && !hasConnectionValue(h.h, strClose) && !yield(strConnection, strClose) {
 			return
 		}
 	}
@@ -1989,9 +2255,6 @@ func (h *RequestHeader) del(key []byte) {
 		if d := h.dedicatedUserAgent(); d.value != nil {
 			h.restoreTrailer(d)
 		}
-		// Raw-header mode stores the field itself; removing it in place
-		// keeps the values after it, and those returning, in order.
-		h.h = delAllArgsStable(h.h, HeaderTrailer)
 		h.unannounceTrailers()
 	}
 	h.h = delAllArgs(h.h, b2s(key))
@@ -2242,7 +2505,7 @@ func (h *ResponseHeader) AddBytesKV(key, value []byte) {
 // Use Add for setting multiple header values under the same key.
 func (h *ResponseHeader) Set(key, value string) {
 	h.bufK, h.bufV = initHeaderKV(h.bufK, h.bufV, key, value, h.disableNormalizing)
-	h.SetCanonical(h.bufK, h.bufV)
+	h.setCanonical(h.bufK, h.bufV)
 }
 
 // SetBytesK sets the given 'key: value' header.
@@ -2270,7 +2533,7 @@ func (h *ResponseHeader) SetBytesK(key []byte, value string) {
 // Use AddBytesV for setting multiple header values under the same key.
 func (h *ResponseHeader) SetBytesV(key string, value []byte) {
 	h.bufK = getHeaderKeyBytes(h.bufK, key, h.disableNormalizing)
-	h.SetCanonical(h.bufK, value)
+	h.setCanonical(h.bufK, value)
 }
 
 // SetBytesKV sets the given 'key: value' header.
@@ -2285,11 +2548,12 @@ func (h *ResponseHeader) SetBytesV(key string, value []byte) {
 func (h *ResponseHeader) SetBytesKV(key, value []byte) {
 	h.bufK = append(h.bufK[:0], key...)
 	normalizeHeaderKey(h.bufK, h.disableNormalizing)
-	h.SetCanonical(h.bufK, value)
+	h.setCanonical(h.bufK, value)
 }
 
 // SetCanonical sets the given 'key: value' header assuming that
-// key is in canonical form.
+// key is in canonical form. A key holding bytes that are invalid in a header
+// name is sanitized like in Set.
 //
 // Please note that the Set-Cookie header will not clear previous cookies,
 // use SetCookie instead to reset cookies.
@@ -2297,6 +2561,10 @@ func (h *ResponseHeader) SetBytesKV(key, value []byte) {
 // If the header is set as a Trailer (forbidden trailers will not be set, see SetTrailer for more details),
 // it will be sent after the chunked response body.
 func (h *ResponseHeader) SetCanonical(key, value []byte) {
+	h.setCanonical(sanitizeCanonicalHeaderKey(&h.bufK, key), value)
+}
+
+func (h *ResponseHeader) setCanonical(key, value []byte) {
 	h.bufV = initHeaderValueBytes(h.bufV, value)
 	if h.setSpecialHeader(key, h.bufV, false) {
 		return
@@ -2482,7 +2750,7 @@ func (h *RequestHeader) AddBytesKV(key, value []byte) {
 // Use Add for setting multiple header values under the same key.
 func (h *RequestHeader) Set(key, value string) {
 	h.bufK, h.bufV = initHeaderKV(h.bufK, h.bufV, key, value, h.disableNormalizing)
-	h.SetCanonical(h.bufK, h.bufV)
+	h.setCanonical(h.bufK, h.bufV)
 }
 
 // SetBytesK sets the given 'key: value' header.
@@ -2510,7 +2778,7 @@ func (h *RequestHeader) SetBytesK(key []byte, value string) {
 // Use AddBytesV for setting multiple header values under the same key.
 func (h *RequestHeader) SetBytesV(key string, value []byte) {
 	h.bufK = getHeaderKeyBytes(h.bufK, key, h.disableNormalizing)
-	h.SetCanonical(h.bufK, value)
+	h.setCanonical(h.bufK, value)
 }
 
 // SetBytesKV sets the given 'key: value' header.
@@ -2525,11 +2793,12 @@ func (h *RequestHeader) SetBytesV(key string, value []byte) {
 func (h *RequestHeader) SetBytesKV(key, value []byte) {
 	h.bufK = append(h.bufK[:0], key...)
 	normalizeHeaderKey(h.bufK, h.disableNormalizing)
-	h.SetCanonical(h.bufK, value)
+	h.setCanonical(h.bufK, value)
 }
 
 // SetCanonical sets the given 'key: value' header assuming that
-// key is in canonical form.
+// key is in canonical form. A key holding bytes that are invalid in a header
+// name is sanitized like in Set.
 //
 // Please note that the Cookie header will not clear previous cookies,
 // delete cookies before calling in order to reset cookies.
@@ -2537,6 +2806,10 @@ func (h *RequestHeader) SetBytesKV(key, value []byte) {
 // If the header is set as a Trailer (forbidden trailers will not be set, see SetTrailer for more details),
 // it will be sent after the chunked request body.
 func (h *RequestHeader) SetCanonical(key, value []byte) {
+	h.setCanonical(sanitizeCanonicalHeaderKey(&h.bufK, key), value)
+}
+
+func (h *RequestHeader) setCanonical(key, value []byte) {
 	h.bufV = initHeaderValueBytes(h.bufV, value)
 	if h.setSpecialHeader(key, h.bufV, false) {
 		return
@@ -2577,6 +2850,9 @@ func (h *ResponseHeader) PeekCanonical(key []byte) []byte {
 
 // Peek returns header value for the given key.
 //
+// Peek never returns received request trailers. Use PeekTrailer for those.
+// If the header is absent, Peek still returns a locally set trailer value.
+//
 // The returned value is valid until the request is released,
 // either though ReleaseRequest or your request handler returning.
 // Do not store references to returned value. Make copies instead.
@@ -2586,6 +2862,8 @@ func (h *RequestHeader) Peek(key string) []byte {
 }
 
 // PeekBytes returns header value for the given key.
+//
+// Like Peek, it does not return received trailers.
 //
 // The returned value is valid until the request is released,
 // either though ReleaseRequest or your request handler returning.
@@ -2665,6 +2943,9 @@ func (h *RequestHeader) peek(key []byte) []byte {
 
 // PeekAll returns all header value for the given key.
 //
+// Like Peek, it does not return received trailers; use PeekAllTrailer for
+// them.
+//
 // The returned value is valid until the request is released,
 // either though ReleaseRequest or your request handler returning.
 // Any future calls to the Peek* will modify the returned value.
@@ -2690,11 +2971,11 @@ func (h *RequestHeader) peekAll(key []byte) [][]byte {
 			h.mulHeader = append(h.mulHeader, h.userAgent)
 		}
 		h.mulHeader = peekAllArgBytesToDst(h.mulHeader, h.h, key)
-		h.mulHeader = peekAllArgBytesToDst(h.mulHeader, h.trailerH, key)
+		h.appendLocalTrailers(key)
 	case HeaderConnection:
 		origLen := len(h.mulHeader)
 		h.mulHeader = peekAllArgBytesToDst(h.mulHeader, h.h, key)
-		if h.ConnectionClose() && (len(h.mulHeader) == origLen || !hasConnectionCloseValue(h.h)) {
+		if h.ConnectionClose() && (len(h.mulHeader) == origLen || !hasConnectionValue(h.h, strClose)) {
 			h.mulHeader = append(h.mulHeader, strClose)
 		}
 	case HeaderContentLength:
@@ -2715,7 +2996,7 @@ func (h *RequestHeader) peekAll(key []byte) [][]byte {
 		}
 	default:
 		h.mulHeader = peekAllArgBytesToDst(h.mulHeader, h.h, key)
-		h.mulHeader = peekAllArgBytesToDst(h.mulHeader, h.trailerH, key)
+		h.appendLocalTrailers(key)
 	}
 	return h.mulHeader
 }
@@ -2751,7 +3032,7 @@ func (h *ResponseHeader) peekAll(key []byte) [][]byte {
 	case HeaderConnection:
 		origLen := len(h.mulHeader)
 		h.mulHeader = peekAllArgBytesToDst(h.mulHeader, h.h, key)
-		if h.ConnectionClose() && (len(h.mulHeader) == origLen || !hasConnectionCloseValue(h.h)) {
+		if h.ConnectionClose() && (len(h.mulHeader) == origLen || !hasConnectionValue(h.h, strClose)) {
 			h.mulHeader = append(h.mulHeader, strClose)
 		}
 	case HeaderContentLength:
@@ -2805,9 +3086,9 @@ func (h *ResponseHeader) PeekKeys() [][]byte {
 
 // PeekTrailer returns the first trailer value for the given key.
 //
-// Unlike Peek, it only searches the trailer section, so an ordinary header
-// with the same name is not returned. Received trailers are available after
-// the chunked body has been read.
+// It only searches the trailer section, so an ordinary header with the same
+// name is not returned. Received trailers are available after the chunked
+// body has been read.
 //
 // The returned value is valid until the request or response is reused or
 // released. Do not store references to it. Make copies instead.
@@ -2929,6 +3210,19 @@ func (h *ResponseHeader) tryRead(r *bufio.Reader, n int) error {
 		return headerError("response", err, errParse, b, h.secureErrorLogMessage)
 	}
 	mustDiscard(r, headersLen)
+	return nil
+}
+
+// ReadTrailer reads request trailers from r. Use PeekTrailer or
+// PeekAllTrailer to access the received values.
+func (h *RequestHeader) ReadTrailer(r *bufio.Reader) error {
+	start := len(h.trailerH)
+	if err := h.header.ReadTrailer(r); err != nil {
+		return err
+	}
+	for i := start; i < len(h.trailerH); i++ {
+		h.trailerH[i].receivedTrailer = true
+	}
 	return nil
 }
 
@@ -3085,15 +3379,16 @@ func (h *RequestHeader) tryRead(r *bufio.Reader, n int) error {
 		return fmt.Errorf("error when reading request headers: %w", err)
 	}
 	b = mustPeekBuffered(r)
-	if n > 1 && !h.blockTerminated(b) {
+	if n > 1 {
 		// A retry reparses the whole block, so it waits for the terminator;
-		// the request line is still checked as soon as it is complete, and an
-		// empty block is complete at its CRLF.
+		// the request line is still checked as soon as it is complete.
 		m, errParse := h.parseFirstLine(b)
 		if errParse != nil {
 			return headerError("request", err, errParse, b, h.secureErrorLogMessage)
 		}
-		if !emptyHeaderBlock(b[m:]) {
+		block := b[m:]
+		if requestHeaderBlockEnd(block, h.terminatorSearched) == 0 {
+			h.terminatorSearched = len(block)
 			return headerError("request", err, ErrNeedMore, b, h.secureErrorLogMessage)
 		}
 	}
@@ -3381,7 +3676,7 @@ func (h *ResponseHeader) AppendBytes(dst []byte) []byte {
 		}
 	}
 
-	if h.ConnectionClose() && !hasConnectionCloseValue(h.h) {
+	if h.ConnectionClose() && !hasConnectionValue(h.h, strClose) {
 		dst = appendHeaderLine(dst, strConnection, strClose)
 	}
 
@@ -3500,7 +3795,7 @@ func (h *RequestHeader) AppendBytes(dst []byte) []byte {
 		dst = append(dst, '\r', '\n')
 	}
 
-	if h.ConnectionClose() && !h.disableSpecialHeader && !hasConnectionCloseValue(h.h) {
+	if h.ConnectionClose() && !h.disableSpecialHeader && !hasConnectionValue(h.h, strClose) {
 		dst = appendHeaderLine(dst, strConnection, strClose)
 	}
 
@@ -3555,6 +3850,7 @@ func (h *RequestHeader) parse(buf []byte) (int, error) {
 func (h *header) parseTrailer(src []byte) (int, error) {
 	var s headerScanner
 	s.b = src
+	s.secure = h.secureErrorLogMessage
 	var set trailerSet
 
 	for s.next() {
@@ -3572,7 +3868,10 @@ func (h *header) parseTrailer(src []byte) (int, error) {
 			return 0, fmt.Errorf("forbidden trailer key %q", s.key)
 		}
 		if !s.valueValid {
-			return 0, fmt.Errorf("invalid trailer value %q", s.value)
+			if h.secureErrorLogMessage {
+				return 0, errInvalidTrailerValue
+			}
+			return 0, fmt.Errorf("%w %q", errInvalidTrailerValue, s.value)
 		}
 		h.trailerH = appendArgNormalized(h.trailerH, s.key, s.value, disable)
 		// An unannounced field still arrived in the trailer section; the key
@@ -3696,7 +3995,7 @@ func (h *ResponseHeader) parseFirstLine(buf []byte) (int, error) {
 	}
 	if !isHTTPVersion(protoStr) {
 		if h.secureErrorLogMessage {
-			return 0, fmt.Errorf("unsupported http version %q", protoStr)
+			return 0, errUnsupportedHTTPVersion
 		}
 		return 0, fmt.Errorf("unsupported http version %q in %q", protoStr, buf)
 	}
@@ -3761,6 +4060,9 @@ func (h *RequestHeader) parseFirstLine(buf []byte) (int, error) {
 	b = b[n+1:]
 	n = bytes.IndexByte(b, ' ')
 	if n < 0 {
+		if h.secureErrorLogMessage {
+			return 0, ErrRequestFirstLineMissingSpace
+		}
 		return 0, fmt.Errorf("cannot find whitespace in the first line of request %q", buf)
 	}
 
@@ -3769,7 +4071,7 @@ func (h *RequestHeader) parseFirstLine(buf []byte) (int, error) {
 
 	if !http11 && !isHTTPVersion(protoStr) {
 		if h.secureErrorLogMessage {
-			return 0, fmt.Errorf("unsupported http version %q", protoStr)
+			return 0, errUnsupportedHTTPVersion
 		}
 		return 0, fmt.Errorf("unsupported http version %q in %q", protoStr, buf)
 	}
@@ -3783,7 +4085,8 @@ func (h *RequestHeader) parseFirstLine(buf []byte) (int, error) {
 
 	if err := validateRequestURI(h.method, b[:n]); err != nil {
 		if h.secureErrorLogMessage {
-			return 0, fmt.Errorf("invalid request uri %q", b[:n])
+			// The validation error carries no request bytes; the URI can.
+			return 0, err
 		}
 		return 0, fmt.Errorf("invalid request uri %q in %q: %w", b[:n], buf, err)
 	}
@@ -3796,7 +4099,8 @@ func (h *RequestHeader) parseFirstLine(buf []byte) (int, error) {
 }
 
 func validateRequestURI(method, requestURI []byte) error {
-	if stringContainsCTLByte(requestURI) {
+	// A request-target cannot contain a fragment (RFC 9112, section 3.2).
+	if stringContainsCTLByte(requestURI) || bytes.IndexByte(requestURI, '#') >= 0 {
 		return ErrorInvalidURI
 	}
 	// Asterisk-form request-target is only valid for server-wide OPTIONS requests (RFC 9112, section 3.2.4).
@@ -3828,6 +4132,7 @@ func (h *ResponseHeader) parseHeaders(buf []byte) (int, error) {
 
 	var s headerScanner
 	s.b = buf
+	s.secure = h.secureErrorLogMessage
 	var kv *argsKV
 	var trailers trailerSet
 	transferEncodingSeen := false
@@ -3854,7 +4159,10 @@ func (h *ResponseHeader) parseHeaders(buf []byte) (int, error) {
 
 		if !s.valueValid {
 			h.connectionClose = true
-			return 0, fmt.Errorf("invalid header value %q", s.value)
+			if h.secureErrorLogMessage {
+				return 0, errInvalidHeaderValue
+			}
+			return 0, fmt.Errorf("%w %q", errInvalidHeaderValue, s.value)
 		}
 
 		switch s.key[0] | 0x20 {
@@ -3981,6 +4289,8 @@ func (h *RequestHeader) parseHeaders(buf []byte) (headersLen, rawSaved int, err 
 	var s headerScanner
 	s.b = buf
 	s.raw = &h.rawHeaders
+	s.request = true
+	s.secure = h.secureErrorLogMessage
 	var trailers trailerSet
 
 	for s.next() {
@@ -3988,7 +4298,10 @@ func (h *RequestHeader) parseHeaders(buf []byte) (headersLen, rawSaved int, err 
 		s.key = trimTrailingSpace(s.key)
 		if len(s.key) != len(key) {
 			h.connectionClose = true
-			return 0, 0, fmt.Errorf("invalid header key %q", key)
+			if h.secureErrorLogMessage {
+				return 0, 0, errInvalidHeaderKey
+			}
+			return 0, 0, fmt.Errorf("%w %q", errInvalidHeaderKey, key)
 		}
 
 		if len(s.key) == 0 {
@@ -3998,7 +4311,10 @@ func (h *RequestHeader) parseHeaders(buf []byte) (headersLen, rawSaved int, err 
 
 		if !s.valueValid {
 			h.connectionClose = true
-			return 0, 0, fmt.Errorf("invalid header value %q", s.value)
+			if h.secureErrorLogMessage {
+				return 0, 0, errInvalidHeaderValue
+			}
+			return 0, 0, fmt.Errorf("%w %q", errInvalidHeaderValue, s.value)
 		}
 
 		disableNormalizing := h.disableNormalizing || s.keyHasSpace
@@ -4235,10 +4551,11 @@ func hasOtherHeaderValue(s, value []byte) bool {
 	return false
 }
 
-func hasConnectionCloseValue(h []argsKV) bool {
+// hasConnectionValue reports whether any Connection line in h lists value.
+func hasConnectionValue(h []argsKV, value []byte) bool {
 	for i := range h {
 		if caseInsensitiveCompare(h[i].key, strConnection) {
-			if hasHeaderValue(h[i].value, strClose) {
+			if hasHeaderValue(h[i].value, value) {
 				return true
 			}
 		}
@@ -4302,16 +4619,50 @@ func normalizeHeaderKey(b []byte, disableNormalizing bool) {
 	// If the header isn't valid, we don't normalize it.
 	for _, c := range b {
 		if !validHeaderFieldByte(c) {
-			// Neutralise any CR/LF in the key so a header name can't break
-			// the message framing, mirroring the value handling in
-			// initHeaderValueBytes. A valid key holds neither, so only a key
-			// carrying a space or an otherwise invalid byte needs it.
-			removeNewLines(b)
+			sanitizeInvalidHeaderKey(b)
 			return
 		}
 	}
 
 	normalizeHeaderKeyValidated(b, disableNormalizing)
+}
+
+// sanitizeCanonicalHeaderKey returns key, or a sanitized copy in *buf if key
+// holds bytes that could change where peers see the header name or line end.
+func sanitizeCanonicalHeaderKey(buf *[]byte, key []byte) []byte {
+	valid := true
+	for _, c := range key {
+		if !validHeaderFieldByte(c) {
+			valid = false
+			break
+		}
+	}
+	if valid {
+		return key
+	}
+	*buf = append((*buf)[:0], key...)
+	sanitizeInvalidHeaderKey(*buf)
+	return *buf
+}
+
+// sanitizeInvalidHeaderKey keeps delimiters in a name from changing where
+// peers see the header name or line end. Only edge whitespace is structural.
+func sanitizeInvalidHeaderKey(b []byte) {
+	for i, c := range b {
+		switch c {
+		case ':':
+			b[i] = '_'
+		case '\r', '\n':
+			b[i] = ' '
+		}
+	}
+	if b[0] == ' ' || b[0] == '\t' {
+		b[0] = '_'
+	}
+	last := len(b) - 1
+	if b[last] == ' ' || b[last] == '\t' {
+		b[last] = '_'
+	}
 }
 
 func normalizeHeaderKeyValidated(b []byte, disableNormalizing bool) {

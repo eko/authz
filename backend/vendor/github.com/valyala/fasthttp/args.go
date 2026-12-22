@@ -50,9 +50,10 @@ type Args struct {
 }
 
 type argsKV struct {
-	key     []byte
-	value   []byte
-	noValue bool
+	key             []byte
+	value           []byte
+	noValue         bool
+	receivedTrailer bool // Parsed request trailers stay out of the header section.
 }
 
 // Reset clears query args.
@@ -196,12 +197,12 @@ func (a *Args) WriteTo(w io.Writer) (int64, error) {
 
 // Del deletes argument with the given key from query args.
 func (a *Args) Del(key string) {
-	a.args = delAllArgsStable(a.args, key)
+	a.args = delAllArgs(a.args, key)
 }
 
 // DelBytes deletes argument with the given key from query args.
 func (a *Args) DelBytes(key []byte) {
-	a.args = delAllArgsStable(a.args, b2s(key))
+	a.args = delAllArgs(a.args, b2s(key))
 }
 
 // Add adds 'key=value' argument.
@@ -415,11 +416,12 @@ func copyArgs(dst, src []argsKV) []argsKV {
 			dstKV.value = append(dstKV.value[:0], srcKV.value...)
 		}
 		dstKV.noValue = srcKV.noValue
+		dstKV.receivedTrailer = srcKV.receivedTrailer
 	}
 	return dst
 }
 
-func delAllArgsStable(args []argsKV, key string) []argsKV {
+func delAllArgs(args []argsKV, key string) []argsKV {
 	for i := range args {
 		if key != string(args[i].key) {
 			continue
@@ -437,18 +439,6 @@ func delAllArgsStable(args []argsKV, key string) []argsKV {
 	return args
 }
 
-func delAllArgs(args []argsKV, key string) []argsKV {
-	n := len(args)
-	for i := 0; i < n; i++ {
-		if key == string(args[i].key) {
-			args[i], args[n-1] = args[n-1], args[i]
-			n--
-			i--
-		}
-	}
-	return args[:n]
-}
-
 func setArgBytes(h []argsKV, key, value []byte, noValue bool) []argsKV {
 	return setArg(h, b2s(key), b2s(value), noValue)
 }
@@ -464,7 +454,8 @@ func setArg(h []argsKV, key, value string, noValue bool) []argsKV {
 				kv.value = append(kv.value[:0], value...)
 			}
 			kv.noValue = noValue
-			tail := delAllArgsStable(h[i+1:], b2s(kv.key))
+			kv.receivedTrailer = false
+			tail := delAllArgs(h[i+1:], b2s(kv.key))
 			return h[:i+1+len(tail)]
 		}
 	}
@@ -498,6 +489,7 @@ func appendArgNormalized(args []argsKV, key, value []byte, disableNormalizing bo
 	}
 	kv.value = append(kv.value[:0], value...)
 	kv.noValue = argsHasValue
+	kv.receivedTrailer = false
 	return args
 }
 
@@ -511,6 +503,7 @@ func appendArg(args []argsKV, key, value string, noValue bool) []argsKV {
 		kv.value = append(kv.value[:0], value...)
 	}
 	kv.noValue = noValue
+	kv.receivedTrailer = false
 	return args
 }
 

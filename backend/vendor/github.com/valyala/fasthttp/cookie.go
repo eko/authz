@@ -289,11 +289,12 @@ func (c *Cookie) Reset() {
 // AppendBytes appends cookie representation to dst and returns
 // the extended dst.
 func (c *Cookie) AppendBytes(dst []byte) []byte {
-	if len(c.key) > 0 {
+	// Keep the value of a nameless cookie from being read as a name=value pair.
+	if len(c.key) > 0 || bytes.IndexByte(c.value, '=') >= 0 {
 		dst = append(dst, c.key...)
 		dst = append(dst, '=')
 	}
-	dst = append(dst, c.value...)
+	dst = appendCookieValue(dst, c.value)
 
 	if c.maxAge != 0 {
 		dst = append(dst, ';', ' ')
@@ -542,6 +543,31 @@ func appendCookiePart(dst, key, value []byte) []byte {
 	return append(dst, value...)
 }
 
+// appendCookieValue emits a cookie value, quoting it when it carries leading
+// or trailing whitespace. The parser strips DQUOTEs after trimming
+// (decodeCookieArg, trimCookieArgNoCopy), so a quoted value keeps its inner
+// edge whitespace, while a raw emit would be trimmed on the next parse and
+// the cookie would be silently changed or, for a whitespace-only value,
+// dropped. Values containing '"' or '\' are left raw: they cannot come from
+// a parse (validCookieValue rejects them) and quoting them would nest.
+// Values containing a tab are left raw too: net/http trims the tab and still
+// returns the cookie, while a quoted tab value is rejected outright.
+// A trailing tab rules out quoting even if a leading space would trigger the scan.
+func appendCookieValue(dst, value []byte) []byte {
+	if len(value) > 0 &&
+		(value[0] == ' ' || value[len(value)-1] == ' ') &&
+		value[len(value)-1] != '\t' &&
+		!bytes.ContainsAny(value, "\"\\\t") {
+		// Grow once for the value and both quotes, so a Peek on the header
+		// stays at the allocations a raw value needs.
+		dst = slices.Grow(dst, len(value)+2)
+		dst = append(dst, '"')
+		dst = append(dst, value...)
+		return append(dst, '"')
+	}
+	return append(dst, value...)
+}
+
 // getCookieKey returns the key of a Set-Cookie value the same way
 // Cookie.ParseBytes does: a cookie without '=' in its name-value pair,
 // such as "sid; Path=/", has an empty key.
@@ -569,7 +595,7 @@ func appendRequestCookieBytes(dst []byte, cookies []argsKV) []byte {
 			// Preserve the empty name if the value could be read as a name=value pair.
 			dst = append(dst, '=')
 		}
-		dst = append(dst, kv.value...)
+		dst = appendCookieValue(dst, kv.value)
 	}
 	return dst
 }
@@ -606,79 +632,55 @@ type cookieScanner struct {
 	b []byte
 }
 
+// nextRaw reads the next cookie and sets key and val to the parts of the
+// scanned bytes that hold its name and value.
 func (s *cookieScanner) nextRaw(key, val *[]byte) bool {
-	b := s.b
-	if len(b) == 0 {
-		return false
-	}
-
-	isKey := true
-	k := 0
-	for i, c := range b {
-		switch c {
-		case '=':
-			if isKey {
-				isKey = false
-				*key = trimCookieArgNoCopy(b[:i], false)
-				k = i + 1
-			}
-		case ';':
-			if isKey {
-				*key = (*key)[:0]
-			}
-			*val = trimCookieArgNoCopy(b[k:i], true)
-			j := i + 1
-			if j < len(b) && b[j] == ' ' {
-				j++
-			}
-			s.b = b[j:]
-			return true
-		}
-	}
-
-	if isKey {
-		*key = (*key)[:0]
-	}
-	*val = trimCookieArgNoCopy(b[k:], true)
-	s.b = b[len(b):]
-	return true
+	return s.scan(key, val, true)
 }
 
+// next reads the next cookie and copies its name and value into key and val.
 func (s *cookieScanner) next(key, val *[]byte) bool {
+	return s.scan(key, val, false)
+}
+
+// scan reads the next cookie: its name and value, trimmed, and the value
+// unquoted. With raw set, key and val become parts of the scanned bytes;
+// otherwise those bytes are copied into them.
+func (s *cookieScanner) scan(key, val *[]byte, raw bool) bool {
 	b := s.b
 	if len(b) == 0 {
 		return false
 	}
 
-	isKey := true
-	k := 0
-	for i, c := range b {
-		switch c {
-		case '=':
-			if isKey {
-				isKey = false
-				*key = decodeCookieArg(*key, b[:i], false)
-				k = i + 1
-			}
-		case ';':
-			if isKey {
-				*key = (*key)[:0]
-			}
-			*val = decodeCookieArg(*val, b[k:i], true)
-			j := i + 1
-			if j < len(b) && b[j] == ' ' {
-				j++
-			}
-			s.b = b[j:]
-			return true
+	// The cookie ends at the next ';', and a space may follow that. Cookie
+	// values run to tens of bytes, tokens, base64 blobs or form-encoded
+	// state, so a vectorized search for the separator beats visiting every
+	// byte.
+	seg, rest := b, len(b)
+	if i := bytes.IndexByte(b, ';'); i >= 0 {
+		seg, rest = b[:i], i+1
+		if rest < len(b) && b[rest] == ' ' {
+			rest++
 		}
 	}
+	s.b = b[rest:]
 
-	if isKey {
+	// The name ends at the first '='; any later one belongs to the value.
+	// A cookie without one has no name, and seg[i+1:] is then all of it.
+	i := bytes.IndexByte(seg, '=')
+	switch {
+	case i < 0:
 		*key = (*key)[:0]
+	case raw:
+		*key = trimCookieArgNoCopy(seg[:i], false)
+	default:
+		*key = decodeCookieArg(*key, seg[:i], false)
 	}
-	*val = decodeCookieArg(*val, b[k:], true)
-	s.b = b[len(b):]
+	if raw {
+		*val = trimCookieArgNoCopy(seg[i+1:], true)
+	} else {
+		*val = decodeCookieArg(*val, seg[i+1:], true)
+	}
 	return true
 }
 
@@ -699,13 +701,39 @@ func decodeCookieArg(dst, src []byte, skipQuotes bool) []byte {
 	return append(dst[:0], src...)
 }
 
+// cookieValueStop marks the bytes a cookie value can't carry.
+var cookieValueStop = [256]bool{'"': true, ';': true, '\\': true}
+
+// validCookieValue reports whether value holds none of the bytes a cookie
+// value can't carry: '"', ';' and '\'.
+//
+// A value shorter than a word is checked here, a byte at a time. That part
+// has to stay small enough to be inlined, since a call costs more than
+// checking so short a value: the table lookup is what keeps it within the
+// inliner's budget, where comparing with the three bytes is over it.
 func validCookieValue(value []byte) bool {
+	if len(value) >= 8 {
+		return validCookieValueWords(value)
+	}
 	for _, c := range value {
-		if c == '"' || c == ';' || c == '\\' {
+		if cookieValueStop[c] {
 			return false
 		}
 	}
 	return true
+}
+
+// validCookieValueWords is validCookieValue for a value of eight bytes or
+// more. It checks eight bytes at a time, the tail as an overlapping last
+// word.
+func validCookieValueWords(value []byte) bool {
+	n := len(value)
+	for i := 0; i+8 <= n; i += 8 {
+		if anyCookieValueStop(loadWord(value[i:])) {
+			return false
+		}
+	}
+	return n%8 == 0 || !anyCookieValueStop(loadWord(value[n-8:]))
 }
 
 // validCookiePathValue reports whether value is acceptable as a cookie Path.

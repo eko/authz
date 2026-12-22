@@ -13,6 +13,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/bodystream"
 	"github.com/gofiber/fiber/v3/internal/nilerror"
 	"github.com/gofiber/schema"
+	"github.com/valyala/fasthttp"
 )
 
 // CustomBinder An interface to register custom binders.
@@ -154,6 +155,33 @@ func (b *Bind) SkipValidation(skip bool) *Bind {
 	return b
 }
 
+// ValidationSkipped reports whether SkipValidation turned struct validation off for the binds of the request, so
+// code that changes the setting for its own binds can put back what it found.
+func (b *Bind) ValidationSkipped() bool {
+	return b.shouldSkipValidation
+}
+
+// DecoderMediaType returns the media type of the request body as Body reads it to pick a decoder: lower-cased,
+// without parameters, and with a structured syntax suffix read from its last "+", so "application/vnd.api+json"
+// and "application/did+ld+json" are "application/json". Ctx.MediaType returns the type as sent instead.
+func (b *Bind) DecoderMediaType() string {
+	return bindMediaType(&b.ctx.RequestCtx().Request.Header)
+}
+
+// BodyBytes returns the request body as the body binders read it: its content codings undone, and a streamed
+// body held to BodyLimit. It fails as they do, whatever the response already holds: a Content-Encoding the body
+// cannot be decoded from, one that is not implemented and a body past BodyLimit with ErrUnsupportedMediaType,
+// ErrNotImplemented and ErrRequestEntityTooLarge (the first two naming the accepted codings in
+// Accept-Encoding), and any other read failure as a bind error. Unlike Ctx.Body, it never returns the text of
+// an error in the body's place.
+func (b *Bind) BodyBytes() ([]byte, error) {
+	body, err := b.requestBody()
+	if err != nil {
+		return nil, b.returnBodyErr(err)
+	}
+	return body, nil
+}
+
 // Check WithAutoHandling/WithoutAutoHandling errors and return it by usage.
 func (b *Bind) returnErr(err error) error {
 	if nilerror.IsNil(err) {
@@ -185,6 +213,43 @@ func (b *Bind) returnBindErr(err error, source string) error {
 		return newBindError(source, retErr)
 	}
 	return nil
+}
+
+// requestBody returns the request body a body binder decodes, and the error that kept it from being read or
+// decoded. Ctx.Body answers such an error itself and returns its text in the body's place, which a decoder would
+// take for the payload. A custom context is asked through its own Body, which it may have replaced.
+func (b *Bind) requestBody() ([]byte, error) {
+	if c, ok := b.ctx.(*DefaultCtx); ok {
+		return c.bodyOrError()
+	}
+	return b.ctx.Body(), nil
+}
+
+// returnBodyErr returns the failure of a bind whose request body could not be read or decoded. A Content-Encoding
+// Ctx.Body does not undo, one it does not implement and a body past BodyLimit fail the bind with the status it
+// answers them with, 415, 501 and 413, and the first two name the codings that are accepted (RFC 9110 Section
+// 12.5.3); automatic handling sets that status where it sets 400 for a parse failure. Any other failure, such as a
+// body that is not in the coding it names, is a parse failure like the decoder's own.
+func (b *Bind) returnBodyErr(err error) error {
+	var refusal *Error
+	switch {
+	case errors.Is(err, ErrUnsupportedMediaType):
+		refusal = ErrUnsupportedMediaType
+	case errors.Is(err, ErrNotImplemented):
+		refusal = ErrNotImplemented
+	case errors.Is(err, fasthttp.ErrBodyTooLarge):
+		refusal = ErrRequestEntityTooLarge
+	default:
+		return b.returnBindErr(err, BindSourceBody)
+	}
+
+	if refusal != ErrRequestEntityTooLarge {
+		b.ctx.Set(HeaderAcceptEncoding, acceptedContentCodings)
+	}
+	if !b.shouldSkipErrHandling {
+		b.ctx.Status(refusal.Code)
+	}
+	return refusal
 }
 
 // Struct validation.
@@ -302,7 +367,11 @@ func (b *Bind) JSON(out any) error {
 
 	defer releasePooledBinder(&binder.JSONBinderPool, bind)
 
-	if err := b.returnBindErr(bind.Bind(b.ctx.Body(), out), BindSourceBody); err != nil {
+	body, err := b.requestBody()
+	if err != nil {
+		return b.returnBodyErr(err)
+	}
+	if err := b.returnBindErr(bind.Bind(body, out), BindSourceBody); err != nil {
 		return err
 	}
 
@@ -317,7 +386,11 @@ func (b *Bind) CBOR(out any) error {
 
 	defer releasePooledBinder(&binder.CBORBinderPool, bind)
 
-	if err := b.returnBindErr(bind.Bind(b.ctx.Body(), out), BindSourceBody); err != nil {
+	body, err := b.requestBody()
+	if err != nil {
+		return b.returnBodyErr(err)
+	}
+	if err := b.returnBindErr(bind.Bind(body, out), BindSourceBody); err != nil {
 		return err
 	}
 	return b.validateStruct(out)
@@ -331,7 +404,11 @@ func (b *Bind) XML(out any) error {
 
 	defer releasePooledBinder(&binder.XMLBinderPool, bind)
 
-	if err := b.returnBindErr(bind.Bind(b.ctx.Body(), out), BindSourceBody); err != nil {
+	body, err := b.requestBody()
+	if err != nil {
+		return b.returnBodyErr(err)
+	}
+	if err := b.returnBindErr(bind.Bind(body, out), BindSourceBody); err != nil {
 		return err
 	}
 
@@ -381,7 +458,11 @@ func (b *Bind) MsgPack(out any) error {
 
 	defer releasePooledBinder(&binder.MsgPackBinderPool, bind)
 
-	if err := b.returnBindErr(bind.Bind(b.ctx.Body(), out), BindSourceBody); err != nil {
+	body, err := b.requestBody()
+	if err != nil {
+		return b.returnBodyErr(err)
+	}
+	if err := b.returnBindErr(bind.Bind(body, out), BindSourceBody); err != nil {
 		return err
 	}
 
@@ -498,21 +579,45 @@ func getBindingPrecedence(t reflect.Type) ([]bindSource, error) {
 }
 
 // hasBodySource reports whether All binds the body: both Content-Type and body are set.
-// Content-Type goes first, so a streamed body All does not bind stays unread.
+// Content-Type goes first, so a streamed body All does not bind stays unread. A streamed body that cannot be read
+// fails All here, before Body runs, and so for a custom context as well, whose own Body is not asked: a body past
+// BodyLimit with 413 where Body decodes what Ctx.Body returns, as Body fails it for DefaultCtx, and with a parse
+// failure where Body hands it to the form parser or a custom binder.
 func (b *Bind) hasBodySource() (bool, error) {
 	req := b.ctx.Request()
 	if len(req.Header.ContentType()) == 0 {
 		return false, nil
 	}
 	if err := bodystream.Buffer(req, b.ctx.App().config.BodyLimit); err != nil {
+		if b.decodesRequestBody(bindMediaType(&req.Header)) {
+			return false, b.returnBodyErr(err)
+		}
 		return false, b.returnBindErr(err, BindSourceBody)
 	}
 	return len(req.Body()) > 0, nil
 }
 
+// decodesRequestBody reports whether Body binds a body of media type ctype with one of the decoders of what
+// Ctx.Body returns, JSON, XML, MsgPack and CBOR, rather than with a custom binder or the form parser.
+func (b *Bind) decodesRequestBody(ctype string) bool {
+	for _, customBinder := range b.ctx.App().customBinders {
+		if slices.Contains(customBinder.MIMETypes(), ctype) {
+			return false
+		}
+	}
+	switch ctype {
+	case MIMEApplicationJSON, MIMEApplicationMsgPack, MIMETextXML, MIMEApplicationXML, MIMEApplicationCBOR:
+		return true
+	default:
+		return false
+	}
+}
+
 // All binds values from URI params, the request body, the query string,
 // headers, and cookies into the provided struct in precedence order.
 // Returns *BindError on parse failure (manual mode) or *Error with status 400 (auto-handling mode).
+// A streamed body that cannot be read fails it before Body runs, for a custom context as well: one past BodyLimit
+// with ErrRequestEntityTooLarge in both modes where Body would decode it as JSON, XML, MsgPack or CBOR.
 func (b *Bind) All(out any) error {
 	outVal := reflect.ValueOf(out)
 	if outVal.Kind() != reflect.Pointer || outVal.Elem().Kind() != reflect.Struct {
@@ -597,7 +702,45 @@ func mergeStruct(dst, src reflect.Value) {
 		if dstField.IsZero() {
 			if dstField.CanSet() && srcField.IsValid() {
 				dstField.Set(srcField)
+				continue
+			}
+		}
+
+		// Promoted fields merge one by one, like the struct's own fields.
+		switch dstField.Kind() {
+		case reflect.Struct:
+			if !srcField.IsZero() && isPromoted(dst.Type(), i) {
+				mergeStruct(dstField, srcField)
+			}
+		case reflect.Pointer:
+			if !dstField.IsNil() && !srcField.IsNil() && dstField.Elem().Kind() == reflect.Struct && isPromoted(dst.Type(), i) {
+				mergeStruct(dstField.Elem(), srcField.Elem())
+			}
+		default:
+		}
+	}
+}
+
+// bindNameTags are the tags in which a source can give an embedded struct a name of its own.
+var bindNameTags = [...]string{"uri", "json", "xml", "cbor", "msgpack", "form", "query", "header", "cookie"}
+
+// isPromoted reports whether the sources promote the fields of field i of t: a name in a bind tag, such as
+// `json:"meta"`, makes an embedded struct a nested one for the decoders.
+func isPromoted(t reflect.Type, i int) bool {
+	sf := t.Field(i)
+	if !sf.Anonymous {
+		return false
+	}
+	if sf.Tag == "" {
+		return true
+	}
+	for _, key := range bindNameTags {
+		// A bare "-" drops the field, but "-," names it "-".
+		if value := sf.Tag.Get(key); value != "-" {
+			if name, _, _ := strings.Cut(value, ","); name != "" {
+				return false
 			}
 		}
 	}
+	return true
 }
