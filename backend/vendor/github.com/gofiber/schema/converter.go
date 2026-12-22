@@ -7,6 +7,7 @@ package schema
 import (
 	"reflect"
 	"strconv"
+	"unsafe"
 
 	utils "github.com/gofiber/utils/v2"
 )
@@ -207,6 +208,21 @@ func parseNativeInt(s string) (int, bool) {
 	return int(n), err == nil && int64(int(n)) == n
 }
 
+func parseNativeInt8(s string) (int8, bool) {
+	n, err := utils.ParseInt8(s)
+	return n, err == nil
+}
+
+func parseNativeInt16(s string) (int16, bool) {
+	n, err := utils.ParseInt16(s)
+	return n, err == nil
+}
+
+func parseNativeInt32(s string) (int32, bool) {
+	n, err := utils.ParseInt32(s)
+	return n, err == nil
+}
+
 func parseNativeInt64(s string) (int64, bool) {
 	n, err := utils.ParseInt(s)
 	return n, err == nil
@@ -217,9 +233,29 @@ func parseNativeUint(s string) (uint, bool) {
 	return uint(n), err == nil && uint64(uint(n)) == n
 }
 
+func parseNativeUint8(s string) (uint8, bool) {
+	n, err := utils.ParseUint8(s)
+	return n, err == nil
+}
+
+func parseNativeUint16(s string) (uint16, bool) {
+	n, err := utils.ParseUint16(s)
+	return n, err == nil
+}
+
+func parseNativeUint32(s string) (uint32, bool) {
+	n, err := utils.ParseUint32(s)
+	return n, err == nil
+}
+
 func parseNativeUint64(s string) (uint64, bool) {
 	n, err := utils.ParseUint(s)
 	return n, err == nil
+}
+
+func parseNativeFloat32(s string) (float32, bool) {
+	f, err := utils.ParseFloat32(s)
+	return f, err == nil
 }
 
 func parseNativeFloat64(s string) (float64, bool) {
@@ -233,6 +269,66 @@ func parseNativeBool(s string) (bool, bool) {
 	}
 	b, err := strconv.ParseBool(s)
 	return b, err == nil
+}
+
+// setScalar parses val and stores it at p, a field of the builtin kind k,
+// named or not, which can be set, as setBuiltinKind sets one through a
+// reflect.Value: a named type has the layout of its kind's own. It reports
+// whether val parsed, and stores nothing if not.
+func setScalar(p unsafe.Pointer, k reflect.Kind, val string) bool {
+	switch k {
+	case reflect.String:
+		*(*string)(p) = val
+		return true
+	case reflect.Bool:
+		b, ok := parseNativeBool(val)
+		return put(p, b, ok)
+	case reflect.Int:
+		n, ok := parseNativeInt(val)
+		return put(p, n, ok)
+	case reflect.Int8:
+		n, ok := parseNativeInt8(val)
+		return put(p, n, ok)
+	case reflect.Int16:
+		n, ok := parseNativeInt16(val)
+		return put(p, n, ok)
+	case reflect.Int32:
+		n, ok := parseNativeInt32(val)
+		return put(p, n, ok)
+	case reflect.Int64:
+		n, ok := parseNativeInt64(val)
+		return put(p, n, ok)
+	case reflect.Uint:
+		n, ok := parseNativeUint(val)
+		return put(p, n, ok)
+	case reflect.Uint8:
+		n, ok := parseNativeUint8(val)
+		return put(p, n, ok)
+	case reflect.Uint16:
+		n, ok := parseNativeUint16(val)
+		return put(p, n, ok)
+	case reflect.Uint32:
+		n, ok := parseNativeUint32(val)
+		return put(p, n, ok)
+	case reflect.Uint64:
+		n, ok := parseNativeUint64(val)
+		return put(p, n, ok)
+	case reflect.Float32:
+		f, ok := parseNativeFloat32(val)
+		return put(p, f, ok)
+	case reflect.Float64:
+		f, ok := parseNativeFloat64(val)
+		return put(p, f, ok)
+	}
+	return false
+}
+
+// put stores v at p if ok, and returns ok.
+func put[T any](p unsafe.Pointer, v T, ok bool) bool {
+	if ok {
+		*(*T)(p) = v
+	}
+	return ok
 }
 
 // setBuiltinKind parses val and assigns it directly into v for builtin

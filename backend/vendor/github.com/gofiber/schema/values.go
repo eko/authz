@@ -3,6 +3,7 @@ package schema
 import (
 	"errors"
 	"hash/maphash"
+	"mime/multipart"
 	"slices"
 )
 
@@ -12,7 +13,8 @@ var errValuesLength = errors.New("schema: keys and values differ in length")
 
 const (
 	// maxInlinePairs is how many pairs DecodeValues groups in arrays on its
-	// own stack; more are grouped in slices allocated for the call.
+	// own stack; more are grouped in an array of indexPool, or past
+	// maxPooledPairs in one allocated for the call.
 	maxInlinePairs = 32
 	// maxScanPairs is how many pairs are grouped by comparing each key with
 	// the keys before it rather than through a hash table, which for so few
@@ -21,37 +23,32 @@ const (
 )
 
 // source is what a decode reads the values of a key from: the map Decode was
-// given, or the pairs DecodeValues was, grouped by key. It is a struct rather
+// given, or the pairs DecodeValues was, grouped by key, with the files whose
+// keys come first among the pairs. It is a struct rather
 // than an interface so that a DecodeValues call's index, held on its stack,
 // does not escape through a method call the compiler cannot see into.
 type source struct {
 	m     map[string][]string
 	pairs *pairIndex
+	files map[string][]*multipart.FileHeader
 }
 
-// lookup returns the values of key as far as the required-key and default
-// checks read them, which is whether there are any and what the last one is:
+// lookup returns the values of key as far as the required-key checks read
+// them, which is whether there are any and what the last one is:
 // all of them from a map, and the last alone from pairs, which saves
 // gathering them. It reports whether src has the key.
 func (src *source) lookup(key string) ([]string, bool) {
 	if src.pairs != nil {
-		if i := src.pairs.find(key); i >= 0 {
+		if i := src.pairs.find(key); i >= src.pairs.files {
 			l := src.pairs.last[i]
 			return src.pairs.values[l : l+1 : l+1], true
+		} else if i >= 0 {
+			return valuesOfFileKey(src.files[key]), true
 		}
 		return nil, false
 	}
 	v, ok := src.m[key]
 	return v, ok
-}
-
-// hasBytes reports whether src has the key held in key.
-func (src *source) hasBytes(key []byte) bool {
-	if src.pairs != nil {
-		return src.pairs.findBytes(key) >= 0
-	}
-	_, ok := src.m[string(key)]
-	return ok
 }
 
 // pairIndex groups key/value pairs by key without building a map: keys are
@@ -83,6 +80,9 @@ type pairIndex struct {
 	// every other pair
 	last []int32
 	mask uint64
+	// files is how many pairs, from the first, are the keys of multipart files,
+	// whose values are those valuesOfFileKey gives; see withFileKeys
+	files int
 }
 
 // pairSeed seeds the hash of pairIndex. A hash an attacker could predict,

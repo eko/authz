@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -39,6 +40,9 @@ func isNilRegexMatcher(matcher regexMatcher) bool {
 }
 
 func compileRegex(handler any, pattern string) regexMatcher {
+	if deferring, ok := handler.(*deferringRegexHandler); ok {
+		return deferring.stub(pattern)
+	}
 	result := reflect.ValueOf(handler).Call([]reflect.Value{reflect.ValueOf(pattern)})
 	matcher, ok := reflect.TypeAssert[regexMatcher](result[0])
 	if !ok {
@@ -48,6 +52,105 @@ func compileRegex(handler any, pattern string) regexMatcher {
 		panic("fiber: Config.RegexHandler must not return nil")
 	}
 	return matcher
+}
+
+// deferringRegexHandler stands in for a RegexHandler where routes are parsed under an app's router lock, as
+// when an app expands its mounts at startup. The handler is user code that may call locking App methods
+// (GetRoutes, RegisterCustomConstraint), so it is not called there: each pattern gets a deferredConstraint,
+// compiled once the lock is released (resolveDeferredConstraints), or at its first match at the latest. The
+// Analyze of a custom constraint parsed there is user code too, and is deferred the same way.
+type deferringRegexHandler struct {
+	handler any
+	pending *[]*deferredConstraint // the caller holds the lock that guards it
+}
+
+func (d *deferringRegexHandler) stub(pattern string) regexMatcher {
+	stub := &deferredConstraint{handler: d.handler, pattern: pattern}
+	*d.pending = append(*d.pending, stub)
+	return stub
+}
+
+// deferredConstraint is the user code a constraint parsed under a router lock waits to run, see
+// deferringRegexHandler: the RegexHandler call of a regex() matcher, or the Analyze of a custom constraint.
+type deferredConstraint struct {
+	handler     any
+	matcher     regexMatcher
+	recovered   any                // what the handler panicked with, re-raised by every later use
+	analyzer    ConstraintAnalyzer // a custom constraint's own Analyze; nil for a regex() matcher
+	analyzeErr  error              // what analyzer returned: the constraint then gets no typed data, as at registration
+	pattern     string
+	args        []string      // the arguments analyzer reads
+	constraints []*Constraint // the constraints built on it, given the result once it is resolved
+	once        sync.Once
+}
+
+func (d *deferredConstraint) resolve() regexMatcher {
+	d.once.Do(func() {
+		defer func() { d.recovered = recover() }()
+		if d.analyzer != nil {
+			_, d.analyzeErr = d.analyzer.Analyze(d.args)
+			return
+		}
+		d.matcher = compileRegex(d.handler, d.pattern)
+	})
+	if d.recovered != nil {
+		panic(d.recovered)
+	}
+	return d.matcher
+}
+
+// MatchString implements regexMatcher.
+func (d *deferredConstraint) MatchString(s string) bool {
+	return d.resolve().MatchString(s)
+}
+
+// resolveDeferredConstraints compiles deferred matchers, then sets RegexCompiler on their constraints under app's
+// router lock, as newConstraint does for the default engine. The caller holds no router lock.
+func (app *App) resolveDeferredConstraints(pending []*deferredConstraint) {
+	if len(pending) == 0 {
+		return
+	}
+	for i, stub := range pending {
+		func() {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					// The failed matcher and the ones after it stay pending, so the next start fails or compiles them.
+					app.mutex.Lock()
+					app.mountFields.deferredConstraints = append(slices.Clone(pending[i:]), app.mountFields.deferredConstraints...)
+					app.mutex.Unlock()
+					panic(recovered)
+				}
+			}()
+			stub.resolve()
+		}()
+	}
+	app.mutex.Lock()
+	defer app.mutex.Unlock()
+	for _, stub := range pending {
+		if stub.analyzer != nil {
+			for _, c := range stub.constraints {
+				// The stub held the constraint's place in its typed data until Analyze ran; a failed Analyze leaves no
+				// typed data, as the same failure at registration does.
+				if len(c.typedData) == 2 && c.typedData[1] == any(stub) {
+					c.typedData = c.typedData[:1:1]
+					if stub.analyzeErr != nil {
+						c.typedData = nil
+					}
+				}
+			}
+			continue
+		}
+		re, isRegexp := stub.matcher.(*regexp.Regexp)
+		for _, c := range stub.constraints {
+			// The compiled matcher replaces the stub, so a request never goes through its sync.Once.
+			if len(c.typedData) > 0 && c.typedData[0] == regexMatcher(stub) {
+				c.typedData = []any{stub.matcher}
+			}
+			if isRegexp {
+				c.RegexCompiler = re
+			}
+		}
+	}
 }
 
 func validateRegexHandler(handler any) any {
@@ -99,10 +202,17 @@ type CustomConstraint interface {
 
 type customConstraintWrapper struct {
 	CustomConstraint
+	// deferred, when set, holds the route being parsed under a router lock: Analyze is then left for after it.
+	deferred *[]*deferredConstraint
 }
 
 func (w *customConstraintWrapper) Analyze(args []string) ([]any, error) {
 	parsedArgs := parseConstraintArgs(args)
+	if analyzer, ok := w.CustomConstraint.(ConstraintAnalyzer); ok && w.deferred != nil {
+		stub := &deferredConstraint{analyzer: analyzer, args: parsedArgs}
+		*w.deferred = append(*w.deferred, stub)
+		return []any{parsedArgs, stub}, nil // Execute reads only the arguments; the stub marks the constraint to settle
+	}
 	if analyzer, ok := w.CustomConstraint.(ConstraintAnalyzer); ok {
 		if _, err := analyzer.Analyze(parsedArgs); err != nil {
 			return nil, err
@@ -139,6 +249,19 @@ func parseConstraintArgs(args []string) []string {
 	return parsed
 }
 
+// errConstraintIntArg is returned for a numeric constraint argument that is not an integer.
+var errConstraintIntArg = errors.New("parse constraint arg: not an integer")
+
+// parseConstraintInt reads a numeric constraint argument. Surrounding whitespace is
+// ignored, so `range(1, 10)` means the same as `range(1,10)`.
+func parseConstraintInt(arg string) (int, error) {
+	n, err := utils.ParseNativeInt(utils.TrimSpace(arg))
+	if err != nil {
+		return 0, errConstraintIntArg
+	}
+	return n, nil
+}
+
 // builtinConstraints is the registry of all built-in constraint handlers.
 var builtinConstraints = []ConstraintHandler{
 	intConstraintType{},
@@ -161,7 +284,11 @@ var builtinConstraints = []ConstraintHandler{
 func findConstraintHandler(name string, regexHandler any, customs []CustomConstraint) ConstraintHandler {
 	for _, cc := range customs {
 		if cc.Name() == name {
-			return &customConstraintWrapper{CustomConstraint: cc}
+			wrapper := &customConstraintWrapper{CustomConstraint: cc}
+			if deferring, ok := regexHandler.(*deferringRegexHandler); ok {
+				wrapper.deferred = deferring.pending
+			}
+			return wrapper
 		}
 	}
 	// A built-in name matches however the pattern spells it: the pattern is now
@@ -218,8 +345,17 @@ func newConstraint(handler ConstraintHandler, rawName string, args []string) *Co
 	}
 	// Populate RegexCompiler for backward compat when using default engine.
 	if canonical == ConstraintRegex && len(c.typedData) > 0 {
-		if re, ok := c.typedData[0].(*regexp.Regexp); ok {
-			c.RegexCompiler = re
+		switch matcher := c.typedData[0].(type) {
+		case *regexp.Regexp:
+			c.RegexCompiler = matcher
+		case *deferredConstraint:
+			matcher.constraints = append(matcher.constraints, c) // set when it compiles
+		default:
+		}
+	}
+	if len(c.typedData) == 2 {
+		if stub, deferred := c.typedData[1].(*deferredConstraint); deferred {
+			stub.constraints = append(stub.constraints, c) // a custom constraint whose Analyze runs later
 		}
 	}
 	return c
@@ -256,12 +392,12 @@ type intConstraintType struct{}
 
 func (intConstraintType) Name() string { return ConstraintInt }
 
-// The int-family constraints (int, min, max, range) deliberately stay on
-// strconv.Atoi: utils.ParseNativeInt benchmarked slower for the short
-// (1-14 digit) params routes actually see, winning only near 19 digits.
+// The int-family constraints (int, min, max, range) use utils.ParseInt. The
+// int64(int(n)) == n check rejects, like strconv.Atoi, a value that does not
+// fit in an int on 32-bit platforms.
 func (intConstraintType) Execute(param string, _ []any) bool {
-	_, err := strconv.Atoi(param)
-	return err == nil
+	n, err := utils.ParseInt(param)
+	return err == nil && int64(int(n)) == n
 }
 
 type boolConstraintType struct{}
@@ -363,9 +499,9 @@ func (minLenConstraintType) Analyze(args []string) ([]any, error) {
 	if len(args) == 0 {
 		return nil, errors.New("minLen constraint requires an argument")
 	}
-	n, err := strconv.Atoi(args[0])
+	n, err := parseConstraintInt(args[0])
 	if err != nil {
-		return nil, fmt.Errorf("parse constraint arg: %w", err)
+		return nil, err
 	}
 	return []any{n}, nil
 }
@@ -389,9 +525,9 @@ func (maxLenConstraintType) Analyze(args []string) ([]any, error) {
 	if len(args) == 0 {
 		return nil, errors.New("maxLen constraint requires an argument")
 	}
-	n, err := strconv.Atoi(args[0])
+	n, err := parseConstraintInt(args[0])
 	if err != nil {
-		return nil, fmt.Errorf("parse constraint arg: %w", err)
+		return nil, err
 	}
 	return []any{n}, nil
 }
@@ -415,9 +551,9 @@ func (lenConstraintType) Analyze(args []string) ([]any, error) {
 	if len(args) == 0 {
 		return nil, errors.New("len constraint requires an argument")
 	}
-	n, err := strconv.Atoi(args[0])
+	n, err := parseConstraintInt(args[0])
 	if err != nil {
-		return nil, fmt.Errorf("parse constraint arg: %w", err)
+		return nil, err
 	}
 	return []any{n}, nil
 }
@@ -441,13 +577,13 @@ func (betweenLenConstraintType) Analyze(args []string) ([]any, error) {
 	if len(args) < 2 {
 		return nil, errors.New("betweenLen constraint requires two arguments")
 	}
-	lo, err := strconv.Atoi(args[0])
+	lo, err := parseConstraintInt(args[0])
 	if err != nil {
-		return nil, fmt.Errorf("parse constraint arg: %w", err)
+		return nil, err
 	}
-	hi, err := strconv.Atoi(args[1])
+	hi, err := parseConstraintInt(args[1])
 	if err != nil {
-		return nil, fmt.Errorf("parse constraint arg: %w", err)
+		return nil, err
 	}
 	return []any{lo, hi}, nil
 }
@@ -476,9 +612,9 @@ func (minConstraintType) Analyze(args []string) ([]any, error) {
 	if len(args) == 0 {
 		return nil, errors.New("min constraint requires an argument")
 	}
-	n, err := strconv.Atoi(args[0])
+	n, err := parseConstraintInt(args[0])
 	if err != nil {
-		return nil, fmt.Errorf("parse constraint arg: %w", err)
+		return nil, err
 	}
 	return []any{n}, nil
 }
@@ -491,8 +627,8 @@ func (minConstraintType) Execute(param string, data []any) bool {
 	if !ok {
 		return false
 	}
-	num, err := strconv.Atoi(param)
-	return err == nil && num >= limit
+	n, err := utils.ParseInt(param)
+	return err == nil && int64(int(n)) == n && int(n) >= limit
 }
 
 type maxConstraintType struct{}
@@ -503,9 +639,9 @@ func (maxConstraintType) Analyze(args []string) ([]any, error) {
 	if len(args) == 0 {
 		return nil, errors.New("max constraint requires an argument")
 	}
-	n, err := strconv.Atoi(args[0])
+	n, err := parseConstraintInt(args[0])
 	if err != nil {
-		return nil, fmt.Errorf("parse constraint arg: %w", err)
+		return nil, err
 	}
 	return []any{n}, nil
 }
@@ -518,8 +654,8 @@ func (maxConstraintType) Execute(param string, data []any) bool {
 	if !ok {
 		return false
 	}
-	num, err := strconv.Atoi(param)
-	return err == nil && num <= limit
+	n, err := utils.ParseInt(param)
+	return err == nil && int64(int(n)) == n && int(n) <= limit
 }
 
 type rangeConstraintType struct{}
@@ -530,13 +666,13 @@ func (rangeConstraintType) Analyze(args []string) ([]any, error) {
 	if len(args) < 2 {
 		return nil, errors.New("range constraint requires two arguments")
 	}
-	lo, err := strconv.Atoi(args[0])
+	lo, err := parseConstraintInt(args[0])
 	if err != nil {
-		return nil, fmt.Errorf("parse constraint arg: %w", err)
+		return nil, err
 	}
-	hi, err := strconv.Atoi(args[1])
+	hi, err := parseConstraintInt(args[1])
 	if err != nil {
-		return nil, fmt.Errorf("parse constraint arg: %w", err)
+		return nil, err
 	}
 	return []any{lo, hi}, nil
 }
@@ -553,8 +689,8 @@ func (rangeConstraintType) Execute(param string, data []any) bool {
 	if !ok {
 		return false
 	}
-	num, err := strconv.Atoi(param)
-	return err == nil && num >= lo && num <= hi
+	n, err := utils.ParseInt(param)
+	return err == nil && int64(int(n)) == n && int(n) >= lo && int(n) <= hi
 }
 
 type regexConstraintType struct {

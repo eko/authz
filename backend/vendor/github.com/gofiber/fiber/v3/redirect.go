@@ -341,8 +341,10 @@ func (r *Redirect) OldInput(key string) OldInputData {
 }
 
 // To redirect to the URL derived from the specified path, with specified status.
+// The Location is sent as Res.Location sends it: a control, a space, a non-ASCII
+// byte and "<> are percent-encoded, and the escapes location already has are kept.
 func (r *Redirect) To(location string) error {
-	r.c.setCanonical(HeaderLocation, location)
+	r.c.setCanonical(HeaderLocation, escapeLocation(location))
 	r.c.Status(r.status)
 
 	r.processFlashMessages()
@@ -361,8 +363,7 @@ func (r *Redirect) Route(name string, config ...RedirectConfig) error {
 
 	// Get location from route name. buildRouteURL already holds the composed
 	// path to this origin, so only the query is left to place.
-	route := r.c.App().GetRoute(name)
-	location, err := r.c.getLocationFromRoute(&route, cfg.Params)
+	location, err := r.c.getLocationFromRoute(r.c.App().namedRoute(name), cfg.Params)
 	if err != nil {
 		return err
 	}
@@ -442,6 +443,10 @@ func (r *Redirect) Back(fallback ...string) error {
 		location = fallback[0]
 	}
 
+	// A 300, 301 or 308 is cacheable by default, and the Referer picks its target.
+	if r.status == StatusMultipleChoices || r.status == StatusMovedPermanently || r.status == StatusPermanentRedirect {
+		r.c.Vary(HeaderReferer)
+	}
 	return r.To(location)
 }
 
@@ -486,6 +491,12 @@ func (r *Redirect) sameOriginReferer(location string) (string, bool) {
 		// reference; anything else is a relative path — except an empty authority
 		// ("//?x", "//#f", "//@"), which names no origin and resolves nowhere.
 		return location, parsed.Scheme == "" && !strings.HasPrefix(location, "//")
+	}
+	// A userinfo subcomponent, "@" included, is not to be generated in a field value, and its presence in a
+	// reference from an untrusted source is to be treated as an error (RFC 9110 Section 4.2.4). The origin
+	// check does not see it, and a user agent sends none in Referer (Section 10.1.3).
+	if parsed.User != nil {
+		return "", false
 	}
 
 	return location, schemehost.Match(parsed.Scheme, parsed.Host, r.c.Scheme(), r.c.Host())
