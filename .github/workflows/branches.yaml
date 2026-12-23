@@ -16,7 +16,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version: "1.26"
-      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+      - uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
         with:
           version: v2.15.0
           working-directory: backend
@@ -41,7 +41,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version: "1.26"
-      - uses: isbang/compose-action@cdaf49f2d715a87c3387e86cb35c772b14f0efe0 # v3.2.1
+      - uses: isbang/compose-action@a4b672ca720989a20a43ebbca654fda8a6aed0c7 # v3.2.4
         with:
           compose-file: "./docker-compose.postgres.yaml"
 
@@ -88,11 +88,11 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version: "1.26"
-      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+      - uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
         with:
           version: v2.15.0
           working-directory: sdk
-      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+      - uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
         with:
           version: v2.15.0
           working-directory: sdk/fiber
