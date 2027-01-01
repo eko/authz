@@ -35,7 +35,7 @@ will be of type url.Values, http.Request.Form, or http.Request.MultipartForm:
 
 		decoder := schema.NewDecoder()
 		// r.PostForm is a map of our POST form values
-		err := decoder.Decode(person, r.PostForm)
+		err = decoder.Decode(person, r.PostForm)
 
 		if err != nil {
 			// Handle error
@@ -66,14 +66,18 @@ The supported field types in the destination struct are:
   - string
   - uint variants (uint, uint8, uint16, uint32, uint64)
   - struct
+  - a type with a registered converter or a TextUnmarshaler implementation,
+    whatever its kind, such as net.IP or a map type
   - a pointer to one of the above types
   - a slice or a pointer to a slice of one of the above types
 
 Non-supported types are simply ignored, however custom types can be registered
-to be converted. A converter registered with RegisterConverter reports a value
-it cannot convert by returning an invalid reflect.Value, which gives the
-ConversionError no reason; one registered with RegisterConverterE returns an
-error instead, which the ConversionError keeps as its Err.
+to be converted. A converter registered with RegisterConverter returns an
+invalid reflect.Value for a value it cannot convert, and the ConversionError
+then gives no reason. One registered with RegisterConverterE returns an error
+instead, which the ConversionError keeps as its Err. A registered converter
+takes priority over the type's TextUnmarshaler implementation, both for a
+single value and for each element of a slice.
 
 To fill nested structs, keys must use a dotted notation as the "path" for the
 field. So for example, to fill the struct Person below:
@@ -97,7 +101,7 @@ This means that an HTML form to fill a Person struct must look like this:
 		<input type="text" name="Phone.Number">
 	</form>
 
-Single values are filled using the first value for a key from the source map.
+Single values are filled using the last value for a key from the source map.
 Slices are filled using all values for a key from the source map. So to fill
 a Person with multiple Phone values, like:
 
@@ -118,7 +122,8 @@ a Person with multiple Phone values, like:
 		<input type="text" name="Phones.2.Number">
 	</form>
 
-Notice that only for slices of structs the slice index is required.
+Notice that the slice index is required only for slices of structs, and for
+slices of arrays of structs that unmarshal themselves.
 This is needed for disambiguation: if the nested struct also had a slice
 field, we could not translate multiple values to it if we did not use an
 index for the parent struct.
@@ -132,10 +137,10 @@ form "<field>.<key>". So to fill a Person with arbitrary attributes, like:
 	}
 
 ...the source map could have the keys "Name", "Attributes.eyes" and
-"Attributes.hair". The key is kept exactly as sent, and everything after the
-field name is the key. Map values are decoded like fields of the value type:
-scalars, types with a converter or a TextUnmarshaler, pointers to them, and
-slices of them.
+"Attributes.hair". Everything after the field name is the map key, kept exactly
+as sent. Map values are decoded like fields of the value type. They can be
+scalars, types with a converter or a TextUnmarshaler, and pointers to or slices
+of those.
 
 There's also the possibility to create a custom type that implements the
 TextUnmarshaler interface, and in this case there's no need to register
@@ -163,7 +168,14 @@ a converter, like:
 	</form>
 
 A struct type with a converter or a TextUnmarshaler, like Email, is decoded as
-a whole from its field's own key, and so is a multipart file field: a key
-below one, like "Emails.0.Name", is an unknown key.
+a whole from its field's own key, and so is a multipart file field. A key below
+one, like "Emails.0.Name", is an unknown key. The same goes for a slice type
+with a converter or a TextUnmarshaler of its own, even a slice of structs, so
+"Recipients.0.Address" is an unknown key too.
+
+In a slice, a struct with a converter or a TextUnmarshaler is decoded from the
+key naming its index, and so is an array of structs that unmarshals itself. A
+slice of any other type that unmarshals itself, like []net.IP, is decoded from
+the field's own key, one element per value.
 */
 package schema

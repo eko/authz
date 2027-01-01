@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math/bits"
 )
 
 type headerScanner struct {
 	initialized bool
+	request     bool // apply request header termination rules
+	secure      bool // keep header bytes out of errors (SecureErrorLogMessage)
 
 	b []byte
 	r int
@@ -38,6 +41,12 @@ type headerScanner struct {
 	err error
 }
 
+var (
+	errInvalidRequestHeaderTerminator = errors.New("invalid request header terminator: expected CRLFCRLF")
+	errHeaderMissingColon             = errors.New("malformed mime header: missing colon")
+	errMalformedHeaderLine            = errors.New("malformed mime header line")
+)
+
 func (s *headerScanner) next() bool {
 	if !s.initialized {
 		if bytes.HasPrefix(s.b, strCRLF) {
@@ -66,30 +75,37 @@ func (s *headerScanner) next() bool {
 			return false
 		}
 		if b[r+1] == '\n' {
-			// The block still has to carry a CRLFCRLF, or a peer that only
-			// accepts that terminator would frame the stream differently.
-			// The line before this one ending in CRLF puts one right here.
-			if (r >= 2 && b[r-1] == '\n' && b[r-2] == '\r') || s.blockComplete() {
+			if r >= 2 && b[r-1] == '\n' && b[r-2] == '\r' {
 				s.r = r + 2
 				return false
 			}
-			s.err = ErrNeedMore
-			return false
+			return s.endMixedLineBlock(r + 2)
 		}
 	case '\n':
-		// A bare-LF blank line ends the block, but only when the block is
-		// really terminated by CRLFCRLF; otherwise more data may still turn
-		// it into one.
-		if s.blockComplete() {
-			s.r = r + 1
-			return false
-		}
-		s.err = ErrNeedMore
-		return false
+		return s.endMixedLineBlock(r + 1)
 	}
 	i := r
 	seenSpace := false
 	innerSpace := false
+	// Eight bytes at a time while the key is letters, digits and '-', as
+	// nearly every key is: a word whose lanes before its first colon all
+	// hold those ends the key at that colon, where the loop below then stops
+	// at once. A word with any other byte, a space included, is left to that
+	// loop from its start.
+	for i <= len(b)-8 {
+		w := loadWord(b[i : i+8])
+		key := headerKeyLanes(w)
+		if colon := matchByteMask(w, ':'); colon != 0 {
+			if first := colon & -colon; (first-1)&highBits&^key == 0 {
+				i += bits.TrailingZeros64(first) >> 3
+			}
+			break
+		}
+		if key != highBits {
+			break
+		}
+		i += 8
+	}
 	for {
 		if i >= len(b) {
 			s.err = ErrNeedMore
@@ -151,12 +167,51 @@ func (s *headerScanner) next() bool {
 	return true
 }
 
-// blockComplete reports whether the header block terminator is present.
+// endMixedLineBlock handles a blank line without a CRLFCRLF at the boundary.
+func (s *headerScanner) endMixedLineBlock(end int) bool {
+	switch {
+	case s.request:
+		s.err = errInvalidRequestHeaderTerminator
+	case s.blockComplete():
+		s.r = end
+	default:
+		s.err = ErrNeedMore
+	}
+	return false
+}
+
+// requestHeaderBlockEnd finds the first blank line, including invalid
+// terminators, so parsing can decide at that boundary. On a retry, start
+// skips bytes already searched for LF. The bytes before each LF determine
+// whether the line is blank, even if they arrived in an earlier read.
+func requestHeaderBlockEnd(b []byte, start int) int {
+	for start < len(b) {
+		i := bytes.IndexByte(b[start:], '\n')
+		if i < 0 {
+			break
+		}
+		start += i + 1
+		lineEnd := start - 1
+		if lineEnd > 0 && b[lineEnd-1] == '\r' {
+			lineEnd--
+		}
+		if lineEnd == 0 || b[lineEnd-1] == '\n' {
+			return start
+		}
+	}
+	return 0
+}
+
+// blockComplete reports whether parsing can reach the end of the header block.
 // The search runs at most once per scan: b is fixed for its duration, and a
 // fold only ever rewrites bytes it has already consumed.
 func (s *headerScanner) blockComplete() bool {
 	if s.blockEnd != 0 {
 		return true
+	}
+	if s.request {
+		s.blockEnd = requestHeaderBlockEnd(s.b, 0)
+		return s.blockEnd != 0
 	}
 	i := bytes.Index(s.b, strCRLFCRLF)
 	if i < 0 {
@@ -178,12 +233,23 @@ func (s *headerScanner) failLine(r int) bool {
 	if len(line) > 0 && line[len(line)-1] == '\r' {
 		line = line[:len(line)-1]
 	}
-	if bytes.IndexByte(line, ':') < 0 {
-		s.err = fmt.Errorf("malformed mime header: missing colon: %q", line)
-		return false
-	}
-	s.err = fmt.Errorf("malformed mime header line: %q", trim(line))
+	s.err = s.malformedLineError(line, bytes.IndexByte(line, ':') >= 0)
 	return false
+}
+
+// malformedLineError reports a bad header line, without its bytes in secure
+// mode.
+func (s *headerScanner) malformedLineError(line []byte, hasColon bool) error {
+	switch {
+	case !hasColon && s.secure:
+		return errHeaderMissingColon
+	case !hasColon:
+		return fmt.Errorf("%w: %q", errHeaderMissingColon, line)
+	case s.secure:
+		return errMalformedHeaderLine
+	default:
+		return fmt.Errorf("%w: %q", errMalformedHeaderLine, trim(line))
+	}
 }
 
 // nextFolded handles a header with continuation lines.
@@ -247,10 +313,7 @@ func (s *headerScanner) readContinuedLineSlice() ([]byte, int, error) {
 
 	colon, innerSpace, valid := scanHeaderKey(line)
 	if !valid {
-		if colon < 0 {
-			return nil, -1, fmt.Errorf("malformed mime header: missing colon: %q", line)
-		}
-		return nil, -1, fmt.Errorf("malformed mime header line: %q", trim(line))
+		return nil, -1, s.malformedLineError(line, colon >= 0)
 	}
 	s.keyHasSpace = innerSpace
 
@@ -354,30 +417,33 @@ func trimTrailingSpace(s []byte) []byte {
 
 // scanValueLine returns the index of the LF ending a header value line and
 // reports whether every byte before it is a valid header value byte. Eight
-// bytes at a time: any lane below 0x20 or equal to 0x7f drops that word to
-// the byte-wise branch, which is where CR, LF and TAB are handled.
+// bytes at a time: the only bytes needing a look are control characters,
+// which controlLanes flags exactly, so the scan goes straight to each of
+// them, the CR of the line end most of all, instead of through the word
+// byte by byte. TAB is the one control character a value may carry.
 func scanValueLine(b []byte) (lf int, valid bool) {
 	valid = true
+	n := len(b)
 	i := 0
-	for ; i+8 <= len(b); i += 8 {
-		if !anyByteIsCTL(loadWord(b[i:])) {
-			continue
-		}
-		for j := i; j < i+8; j++ {
-			switch c := b[j]; {
-			case c == '\n':
+	for ; i <= n-8; i += 8 {
+		for m := controlLanes(loadWord(b[i : i+8])); m != 0; m &= m - 1 {
+			j := i + bits.TrailingZeros64(m)>>3
+			switch b[j] {
+			case '\n':
 				return j, valid
-			case c == '\r':
-				if j+1 < len(b) && b[j+1] == '\n' {
+			case '\r':
+				if j+1 < n && b[j+1] == '\n' {
 					return j + 1, valid
 				}
 				valid = false
-			case validHeaderValueByteTable[c] == 0:
+			case '\t':
+				// A valid value byte, though a control character.
+			default:
 				valid = false
 			}
 		}
 	}
-	for ; i < len(b); i++ {
+	for ; i < n; i++ {
 		switch c := b[i]; {
 		case c == '\n':
 			return i, valid

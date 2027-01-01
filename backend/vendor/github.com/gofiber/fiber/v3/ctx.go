@@ -17,6 +17,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/gofiber/fiber/v3/internal/requesthold"
+	"github.com/gofiber/fiber/v3/internal/wiretarget"
 	"github.com/gofiber/utils/v2"
 	"github.com/valyala/bytebufferpool"
 	"github.com/valyala/fasthttp"
@@ -40,14 +42,9 @@ var (
 	emptyRouteParams   [0]string
 )
 
-// The contextKey type is unexported to prevent collisions with context keys defined in
-// other packages.
-type contextKey int
-
-// userContextKey define the key name for storing context.Context in *fasthttp.RequestCtx
-const (
-	userContextKey contextKey = iota // __local_user_context__
-)
+// userContextKey is the key a context.Context is stored under in the user values of *fasthttp.RequestCtx. Its type is
+// shared with the adaptor middleware, which stores the values of a net/http request's context under it.
+var userContextKey = requesthold.UserContextKey{}
 
 // DefaultCtx is the default implementation of the Ctx interface
 // generation tool `go install github.com/vburenin/ifacemaker@f30b6f9bdbed4b5c4804ec9ba4a04a999525c202`
@@ -71,6 +68,7 @@ type DefaultCtx struct {
 	flashMessages          redirectionMsgs              // Flash messages
 	path                   []byte                       // HTTP path with the modifications by the configuration
 	detectionPath          []byte                       // Route detection path
+	pathSpare              []byte                       // Buffer the first Path override of a request writes to
 	treePathHash           int                          // Hash of the path for the search in the tree
 	pathSlashes            int                          // Number of '/' in the detection path, used to quick-reject routes
 	pathPrint              uint64                       // Fingerprint of the detection path; 0 until the route scan hashes it
@@ -83,6 +81,8 @@ type DefaultCtx struct {
 	shouldSkipNonUseRoutes bool                         // Skip non-use routes while iterating middleware
 	isUserContextSet       bool                         // User context was stored in fasthttp user values
 	pathNeedsNorm          bool                         // pathOriginal holds an escape or a dot segment; set wherever pathOriginal is
+	sentHead               bool                         // The client sent HEAD and a Method override took it off the request
+	pathSwapped            bool                         // A Path override took pathSpare in this request
 }
 
 // TLSHandler hosts the callback hooks Fiber invokes while negotiating TLS
@@ -230,9 +230,9 @@ func (c *DefaultCtx) Context() context.Context {
 	if ctx, ok := c.fasthttp.UserValue(userContextKey).(context.Context); ok && ctx != nil {
 		return ctx
 	}
-	ctx := context.Background()
-	c.SetContext(ctx)
-	return ctx
+	// Not stored: it is the same context on every call, and keeping it cost each request
+	// that asked a write to the user values and another to clear it on release.
+	return context.Background()
 }
 
 // SetContext sets a context implementation by user.
@@ -388,6 +388,10 @@ func (c *DefaultCtx) Next() error {
 // RestartRouting instead of going to the next handler. This may be useful after
 // changing the request path. Note that handlers might be executed again.
 func (c *DefaultCtx) RestartRouting() error {
+	// Only an ErrorHandler for a request the server refused gets here with a method that has no routing tree.
+	if c.methodInt == -1 {
+		return ErrNotImplemented
+	}
 	c.indexRoute = -1
 	// Path may have changed; invalidate the lookahead index
 	c.firstMatchIndex = -1
@@ -758,6 +762,8 @@ func (c *DefaultCtx) RemoteAddr() net.Addr {
 // Hijack registers a handler that takes over the connection once the response is
 // sent, for protocols Fiber does not speak. The connection then closes unless
 // KeepHijackedConns is set, and the handler must not touch the pooled Ctx.
+// The handler is not called for a response that closes the connection, as every
+// response does once the server is shutting down.
 func (c *DefaultCtx) Hijack(handler fasthttp.HijackHandler) {
 	c.fasthttp.Hijack(handler)
 }
@@ -913,9 +919,14 @@ func (c *DefaultCtx) Reset(fctx *fasthttp.RequestCtx) {
 	// Reset matched flag
 	c.isMatched = false
 	c.shouldSkipNonUseRoutes = false
+	c.sentHead = false
+	c.pathSwapped = false
 	c.firstMatchIndex = -1
 	c.route = nil
 	// Set paths
+	if target := fctx.Request.Header.RequestURI(); len(target) > 1 && target[0] == '/' && target[1] == '/' {
+		wiretarget.ReadAsOriginForm(fctx, target)
+	}
 	uri := fctx.URI()
 	c.pathOriginal = c.app.toString(uri.PathOriginal())
 	if uri.DisablePathNormalizing {
@@ -977,9 +988,10 @@ func (c *DefaultCtx) release() {
 // the timeout middleware) and stays nil on the common request path, so requests
 // that are not abandoned pay no additional cost.
 type reclaimLatch struct {
-	releasedCh chan struct{} // closed once the request handler has released the ctx (event b)
-	once       sync.Once     // guards the close-exactly-once of releasedCh
-	owners     atomic.Int32  // reclaimers still waiting; the last one releases the ctx
+	releasedCh chan struct{}      // closed once the request handler has released the ctx (event b)
+	answer     *fasthttp.Response // the timeout response fasthttp held when the reclaim was armed
+	once       sync.Once          // guards the close-exactly-once of releasedCh
+	owners     atomic.Int32       // reclaimers still waiting; the last one releases the ctx
 }
 
 // Abandon marks this context as abandoned. An abandoned context will not be
@@ -1006,8 +1018,22 @@ func (c *DefaultCtx) IsAbandoned() bool {
 // This MUST only be called after all goroutines (including requestHandler and
 // ErrorHandler) have completely finished using this context. Calling it while
 // any goroutine is still running causes races.
+// It does nothing for a context that is not abandoned or whose reclaim ScheduleReclaim
+// armed: a second release would hand one context to two requests.
 func (c *DefaultCtx) ForceRelease() {
-	c.isAbandoned.Store(false)
+	// Read in the reverse of the order ScheduleReclaim writes them: a ctx seen abandoned by it shows its reclaim.
+	if !c.isAbandoned.Load() || c.reclaim.Load() != nil || !c.isAbandoned.CompareAndSwap(true, false) {
+		return
+	}
+	c.releaseAbandoned()
+}
+
+func (c *DefaultCtx) releaseAbandoned() {
+	// Promoted to a custom ctx, c is only its embedded DefaultCtx: pool the ctx the app built.
+	if c.handlerCtx != nil {
+		c.app.ReleaseCtx(c.handlerCtx)
+		return
+	}
 	c.app.ReleaseCtx(c)
 }
 
@@ -1032,18 +1058,18 @@ func (c *DefaultCtx) ForceRelease() {
 // This method calls Abandon internally, so callers do not need to call Abandon
 // separately. Calling Abandon before ScheduleReclaim is still safe (idempotent).
 func (c *DefaultCtx) ScheduleReclaim(handlerDone <-chan struct{}, cancel context.CancelFunc) {
-	c.Abandon()
-
 	// Calls for one request share the latch, so the release signal reaches every
 	// reclaimer and only the last one to finish pools the ctx.
 	latch := c.reclaim.Load()
 	if latch == nil {
-		latch = &reclaimLatch{releasedCh: make(chan struct{})}
+		latch = &reclaimLatch{releasedCh: make(chan struct{}), answer: c.fasthttp.LastTimeoutErrorResponse()}
 		if !c.reclaim.CompareAndSwap(nil, latch) {
 			latch = c.reclaim.Load()
 		}
 	}
 	latch.owners.Add(1)
+	// Only once armed: a ForceRelease that sees the ctx abandoned must see the reclaim too.
+	c.Abandon()
 
 	go func() {
 		<-handlerDone
@@ -1052,9 +1078,40 @@ func (c *DefaultCtx) ScheduleReclaim(handlerDone <-chan struct{}, cancel context
 		}
 		<-latch.releasedCh
 		if latch.owners.Add(-1) == 0 {
-			c.ForceRelease()
+			fctx := c.fasthttp
+			if fctx != nil && fctx.LastTimeoutErrorResponse() != latch.answer {
+				// A fasthttp handler gave up on the request since and still runs on it: leave both to the GC.
+				return
+			}
+			// Before pooling: the Close of the body stream may still use the ctx, as an sse stream's OnDiscard does.
+			// A Close that blocks keeps the ctx out of the pool until it returns.
+			closeTimedOutResponse(fctx)
+			c.isAbandoned.Store(false)
+			c.releaseAbandoned()
+			// After pooling: a value's Close may wait for a goroutine the handler left behind.
+			closeTimedOutRequest(fctx)
 		}
 	}()
+}
+
+// closeTimedOutResponse closes the body stream of a response fasthttp never sends, as it answered the request with
+// a timeout response, which the reset fasthttp never runs on such a request would close.
+func closeTimedOutResponse(fctx *fasthttp.RequestCtx) {
+	if fctx == nil || fctx.LastTimeoutErrorResponse() == nil {
+		return
+	}
+	_ = fctx.Response.CloseBodyStream() //nolint:errcheck // the response is never sent
+}
+
+// closeTimedOutRequest closes what else such a request left open, as that reset would: io.Closer user values and
+// multipart temp files.
+func closeTimedOutRequest(fctx *fasthttp.RequestCtx) {
+	if fctx == nil || fctx.LastTimeoutErrorResponse() == nil {
+		return
+	}
+	// Cleared too: a Close may pool its value for another request.
+	fctx.ResetUserValues()
+	fctx.Request.RemoveMultipartFormFiles()
 }
 
 // signalReleased records that the request handler is done touching an abandoned,
@@ -1133,6 +1190,11 @@ func (c *DefaultCtx) pathSlashCount(app *App) int {
 
 func (c *DefaultCtx) getDetectionPath() string {
 	return c.app.toString(c.detectionPath)
+}
+
+// getPath is the path parameters are cut from, at offsets found in the detection path; a custom Path may not fit them.
+func (c *DefaultCtx) getPath() string {
+	return c.app.toString(c.path)
 }
 
 func (c *DefaultCtx) getValues() *[maxParams]string {

@@ -29,11 +29,12 @@ type ParserConfig struct {
 	ZeroEmpty         bool
 }
 
-// ParserType require two element, type and converter for register.
-// Use ParserType with BodyParser for parsing custom type in form data.
+// ParserType configures a converter for the type of CustomType.
+// ConverterE takes precedence over Converter when both are set.
 type ParserType struct {
 	CustomType any
 	Converter  func(string) reflect.Value
+	ConverterE func(string) (reflect.Value, error)
 }
 
 // tags is used to classify parser's pool; a tag's position is its index in
@@ -107,8 +108,15 @@ func decoderBuilder(aliasTag string, parserConfig ParserConfig) any {
 	// request reset the decoder's type cache. ParserConfig.SetAliasTag is not
 	// honored here: one global tag is incompatible with per-source binding.
 	decoder.SetAliasTag(aliasTag)
+	// A cookie binds as c.Cookies reads it: by its name as written.
+	decoder.ExactNames(aliasTag == bindingCookie)
 	for _, v := range parserConfig.ParserType {
-		decoder.RegisterConverter(reflect.ValueOf(v.CustomType).Interface(), v.Converter)
+		customType := reflect.ValueOf(v.CustomType).Interface()
+		if v.ConverterE != nil {
+			decoder.RegisterConverterE(customType, v.ConverterE)
+		} else {
+			decoder.RegisterConverter(customType, v.Converter)
+		}
 	}
 	decoder.ZeroEmpty(parserConfig.ZeroEmpty)
 	return &pooledDecoder{Decoder: decoder, types: make(map[reflect.Type]*boundType)}
@@ -401,32 +409,42 @@ func checkKeyDepth(key string) error {
 
 // Parse data into the struct with gofiber/schema
 func parseToStruct(aliasTag string, out any, data map[string][]string, files ...map[string][]*multipart.FileHeader) error {
+	// Only a file part fills a *multipart.FileHeader, see fileHeaders.
+	if g := guardFileHeaders(out, files); g != nil {
+		defer g.restore(out)
+	}
+
 	// Get decoder from pool
 	pool := getDecoderPool(aliasTag)
 	schemaDecoder := pool.Get().(*pooledDecoder) //nolint:errcheck,forcetypeassert // not needed
 	defer putDecoder(pool, schemaDecoder)
 
-	for key := range formKeys(data, files) {
+	for key := range formKeys(nil, data, files) {
 		if err := schemaDecoder.admit(out, key); err != nil {
 			return err
 		}
 	}
-	if err := schemaDecoder.checkElements(formKeys(data, files)); err != nil {
+	if err := schemaDecoder.checkElements(formKeys(nil, data, files)); err != nil {
 		return err
 	}
 
 	// Alias tag is baked in at build time (see decoderBuilder); setting it here
 	// would reset the decoder's type cache on every request.
 	if err := schemaDecoder.Decode(out, data, files...); err != nil {
-		return fmt.Errorf("%w", err)
+		return err //nolint:wrapcheck // a wrap adds no context and costs a formatted message per failed bind
 	}
 
 	return nil
 }
 
-// formKeys yields the keys of data and of each of files.
-func formKeys(data map[string][]string, files []map[string][]*multipart.FileHeader) iter.Seq[string] {
+// formKeys yields keys, the keys of data and those of each of files.
+func formKeys(keys []string, data map[string][]string, files []map[string][]*multipart.FileHeader) iter.Seq[string] {
 	return func(yield func(string) bool) {
+		for _, key := range keys {
+			if !yield(key) {
+				return
+			}
+		}
 		for key := range data {
 			if !yield(key) {
 				return
@@ -444,7 +462,11 @@ func formKeys(data map[string][]string, files []map[string][]*multipart.FileHead
 
 // parseValuesToStruct is parseToStruct for key/value pairs: values[i] is a
 // value of keys[i].
-func parseValuesToStruct(aliasTag string, out any, keys, values []string) error {
+func parseValuesToStruct(aliasTag string, out any, keys, values []string, files ...map[string][]*multipart.FileHeader) error {
+	if g := guardFileHeaders(out, files); g != nil {
+		defer g.restore(out)
+	}
+
 	pool := getDecoderPool(aliasTag)
 	schemaDecoder := pool.Get().(*pooledDecoder) //nolint:errcheck,forcetypeassert // not needed
 	defer putDecoder(pool, schemaDecoder)
@@ -454,12 +476,19 @@ func parseValuesToStruct(aliasTag string, out any, keys, values []string) error 
 			return err
 		}
 	}
-	if err := schemaDecoder.checkElements(slices.Values(keys)); err != nil {
+	for _, f := range files {
+		for key := range f {
+			if err := schemaDecoder.admit(out, key); err != nil {
+				return err
+			}
+		}
+	}
+	if err := schemaDecoder.checkElements(formKeys(keys, nil, files)); err != nil {
 		return err
 	}
 
-	if err := schemaDecoder.DecodeValues(out, keys, values); err != nil {
-		return fmt.Errorf("%w", err)
+	if err := schemaDecoder.DecodeValues(out, keys, values, files...); err != nil {
+		return err //nolint:wrapcheck // a wrap adds no context and costs a formatted message per failed bind
 	}
 
 	return nil
@@ -617,6 +646,7 @@ type fieldInfo struct {
 	promoted    map[string]promotedField
 	kinds       map[string]reflect.Kind
 	nestedKinds map[reflect.Kind]struct{}
+	id          uintptr // typeID of the type it describes, which the slot of the cache is checked against
 }
 
 type promotedField struct {
@@ -637,15 +667,11 @@ func unwrapType(t reflect.Type) reflect.Type {
 // interface-keyed hash of a sync.Map lookup was most of what that cost, so a
 // small direct-mapped cache in front answers a type seen before in a few
 // loads. A collision only falls through to the map; nothing is ever wrong,
-// just slower.
+// just slower, and a slot is filled with the field information the map holds,
+// so it costs no allocation.
 type fieldCache struct {
-	slots [fieldCacheSlots]atomic.Pointer[fieldCacheEntry]
+	slots [fieldCacheSlots]atomic.Pointer[fieldInfo]
 	types sync.Map // reflect.Type -> *fieldInfo
-}
-
-type fieldCacheEntry struct {
-	info *fieldInfo
-	id   uintptr
 }
 
 // fieldCacheSlots is a power of two, so a slot is a mask rather than a division.
@@ -794,7 +820,7 @@ func typeID(t reflect.Type) uintptr {
 }
 
 // slot returns the direct-mapped slot a type hashes to.
-func (c *fieldCache) slot(t reflect.Type) *atomic.Pointer[fieldCacheEntry] {
+func (c *fieldCache) slot(t reflect.Type) *atomic.Pointer[fieldInfo] {
 	return &c.slots[(typeID(t)>>4)&(fieldCacheSlots-1)]
 }
 
@@ -802,19 +828,20 @@ func (c *fieldCache) slot(t reflect.Type) *atomic.Pointer[fieldCacheEntry] {
 func (c *fieldCache) get(t reflect.Type, aliasTag string) (*fieldInfo, bool) {
 	id := typeID(t)
 	slot := &c.slots[(id>>4)&(fieldCacheSlots-1)]
-	if e := slot.Load(); e != nil && e.id == id {
-		return e.info, true
+	if info := slot.Load(); info != nil && info.id == id {
+		return info, true
 	}
 
 	val, ok := c.types.Load(t)
 	if !ok {
 		info := buildFieldInfo(t, aliasTag)
+		info.id = id
 		val, _ = c.types.LoadOrStore(t, &info)
 	}
 
 	info, ok := val.(*fieldInfo)
 	if ok {
-		slot.Store(&fieldCacheEntry{id: id, info: info})
+		slot.Store(info)
 	}
 	return info, ok
 }
@@ -988,8 +1015,9 @@ func equalFieldType(out any, kind reflect.Kind, key, aliasTag string) bool {
 }
 
 // FilterFlags returns the media type value by trimming any parameters from a Content-Type header.
+// The media type ends at the ';' or the space or tab before it, as fasthttp's form readers end it.
 func FilterFlags(content string) string {
-	if i := utils.IndexAny2(content, ' ', ';'); i >= 0 {
+	if i := utils.IndexAny3(content, ' ', '\t', ';'); i >= 0 {
 		return content[:i]
 	}
 	return content
@@ -1022,14 +1050,22 @@ func bindFiles(files map[string][]*multipart.FileHeader, key string, headers []*
 // value of each key, and any other map gets the source map parseToMap copies.
 type bindData struct {
 	// values is the source map, for a map destination other than a
-	// map[string]string, and for a multipart form
+	// map[string]string
 	values map[string][]string
 	// last is the last value filed under each key, for a map[string]string
 	// destination
 	last map[string]string
+	// seen is the names a source whose first value wins has filed past the
+	// first len(few), see firstOf
+	seen map[string]struct{}
+	// few is the first names firstOf saw, nFew of them
+	few [8]string
 	// keys and pairValues are the pairs, for a struct destination
 	keys, pairValues []string
-	mode             bindMode
+	// names is a multipart form's part names, sorted
+	names []string
+	nFew  int
+	mode  bindMode
 }
 
 // bindMode is how a bindData keeps what is filed in it.
@@ -1107,10 +1143,15 @@ func (d *bindData) bindAll(aliasTag string, out any, key string, values []string
 	return nil
 }
 
+// maxSplitKeyBytes is the longest key whose value is split: every piece is filed
+// under the whole key, so splitting costs the key's length times its commas.
+const maxSplitKeyBytes = 1 << 10
+
 // split files value under key, split at its commas when splitting is on and
-// the key names a slice of out's.
+// the key, at most maxSplitKeyBytes long, names a slice of out's.
 func (d *bindData) split(aliasTag string, out any, key, value string, enableSplitting bool) { //nolint:revive // the flag is the binder's setting
-	if enableSplitting && strings.IndexByte(value, ',') >= 0 && equalFieldType(out, reflect.Slice, key, aliasTag) {
+	if enableSplitting && len(key) <= maxSplitKeyBytes && strings.IndexByte(value, ',') >= 0 &&
+		equalFieldType(out, reflect.Slice, key, aliasTag) {
 		// A header value is a comma-separated list (RFC 9110 Section 5.6.1): its
 		// elements carry no surrounding OWS, and empty ones are ignored. Quoted
 		// strings are not parsed, so a comma inside one still splits.
@@ -1133,6 +1174,48 @@ func (d *bindData) split(aliasTag string, out any, key, value string, enableSpli
 		return
 	}
 	d.add(key, value)
+}
+
+// firstOf reports whether name is new to this bind. A map destination files each name under itself and is looked up;
+// for a struct the first names are scanned in few, which costs less than hashing them, and past len(few) the map holds
+// them all, so a long list stays linear.
+func (d *bindData) firstOf(name string) bool {
+	switch d.mode {
+	case bindMap:
+		_, filed := d.values[name]
+		return !filed
+	case bindLast:
+		_, filed := d.last[name]
+		return !filed
+	default:
+	}
+	if len(d.seen) == 0 {
+		if slices.Contains(d.few[:d.nFew], name) {
+			return false
+		}
+		if d.nFew < len(d.few) {
+			d.few[d.nFew] = name
+			d.nFew++
+			return true
+		}
+		if d.seen == nil {
+			d.seen = make(map[string]struct{}, 2*len(d.few))
+		}
+		for _, f := range d.few {
+			d.seen[f] = struct{}{}
+		}
+	}
+	n := len(d.seen)
+	d.seen[name] = struct{}{}
+	return len(d.seen) > n
+}
+
+// filedNames returns how many names a map destination holds.
+func (d *bindData) filedNames() int {
+	if d.mode == bindLast {
+		return len(d.last)
+	}
+	return len(d.values)
 }
 
 // add appends value to the values of key.
