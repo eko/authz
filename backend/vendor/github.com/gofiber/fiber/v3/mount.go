@@ -26,6 +26,10 @@ type mountFields struct {
 	// path for different hosts would displace each other, and a lookup would
 	// answer for hosts the domain pattern rejects.
 	domainAppList []domainMountedApp
+	// HEAD routes created for mounted apps while expanding mounts, whose hooks fire after the lock is released.
+	createdTwins []subAppTwins
+	// regex() matchers parsed while expanding mounts, whose RegexHandler runs after the lock is released
+	deferredConstraints []*deferredConstraint
 	// Routes that arrived from a mount which registers no automatic HEAD
 	// routes, kept by route because a path can belong to a mount and to this
 	// app at once
@@ -40,12 +44,25 @@ type mountFields struct {
 	routeConstraints map[*Route][]CustomConstraint
 	// Ordered keys of apps (sorted by key length for Render)
 	appListKeys []string
-	// guards one-time generation of appListKeys
+	// guards the generation of appListKeys by the first Render of an app that no
+	// start has collected the sub-apps of, which generates them otherwise
 	appListKeysOnce sync.Once
-	// check added routes of sub-apps
-	subAppsRoutesAdded sync.Once
-	// check mounted sub-apps
-	subAppsProcessed sync.Once
+	// expanding lets one start at a time put the routes of the mounted apps into
+	// this app's stack, so a start that reaches this app while another expands it
+	// waits and then finds it expanded. It does not make it safe to start two apps
+	// that share this one at the same time: their starts still read and write the
+	// stacks of the apps they share.
+	expanding sync.Mutex
+	// mounts counts the mount routes registered on this app. A start takes in the
+	// mounts registered since the last one: collected and expanded are the counts
+	// its two steps last ran for, so a mount makes both of them due again
+	mounts atomic.Uint32
+	// collected is the count the sub-apps were last collected for (collectSubApps);
+	// guarded by the app's mutex
+	collected uint32
+	// expanded is the count the routes of the mounted apps were last put into the
+	// stack for (expandMounts); guarded by expanding
+	expanded uint32
 	// Whether this app's routes only answer for the hostnames the mount they
 	// came from matches, which is true of the wrapper a domain mount builds
 	hostScopedRoutes bool
@@ -76,10 +93,18 @@ type domainMountedApp struct {
 	declared []CustomConstraint
 }
 
+type mountedRoute struct {
+	clone        *Route
+	owner        *App
+	constraints  []CustomConstraint
+	skipAutoHead bool
+}
+
 // newDomainMount records a mount of mounted at path, normalized and parsed
 // with the routing rules of the app it is being mounted on, so the lookups
-// recognize it the same way the router recognizes its routes.
-func (app *App) newDomainMount(mounted *App, path string, matchers []domainMatcher, ancestors []*App, declared []CustomConstraint) domainMountedApp {
+// recognize it the same way the router recognizes its routes. The caller holds
+// app's lock, so regexHandler defers app's RegexHandler (deferringRegexHandler).
+func (app *App) newDomainMount(mounted *App, path string, matchers []domainMatcher, ancestors []*App, declared []CustomConstraint, regexHandler any) domainMountedApp {
 	raw, pretty, clean := normalizeRoutePattern(path, &app.config, true)
 
 	mount := domainMountedApp{
@@ -96,9 +121,9 @@ func (app *App) newDomainMount(mounted *App, path string, matchers []domainMatch
 	// define a name, as they do when a mount's routes are re-parsed.
 	constraints := mergeCustomConstraints(slices.Clone(declared), app.customConstraints)
 
-	if parser := parseRoute(pretty, app.config.RegexHandler, constraints...); len(parser.params) > 0 {
+	if parser := parseRoute(pretty, regexHandler, constraints...); len(parser.params) > 0 {
 		// As in register: the constraints come from the pattern as written.
-		rawParser := parseRoute(raw, app.config.RegexHandler, constraints...)
+		rawParser := parseRoute(raw, regexHandler, constraints...)
 		parser.adoptConstraints(&rawParser)
 		parser.markTail()
 		mount.parser = &parser
@@ -198,7 +223,7 @@ func (app *App) mount(prefix string, subApp *App) Router {
 	app.mutex.Unlock()
 
 	// register mounted group
-	mountGroup := &Group{Prefix: prefix, app: subApp}
+	mountGroup := newGroup(subApp, prefix, nil)
 	app.register([]string{methodUse}, prefix, mountGroup)
 
 	// Execute onMount hooks
@@ -230,8 +255,8 @@ func (grp *Group) mount(prefix string, subApp *App) Router {
 	grp.app.mutex.Unlock()
 
 	// register mounted group
-	mountGroup := &Group{Prefix: groupPath, app: subApp}
-	grp.app.register([]string{methodUse}, groupPath, mountGroup)
+	mountGroup := newGroup(subApp, groupPath, nil)
+	grp.cursor.Store(grp.app.register([]string{methodUse}, groupPath, mountGroup))
 
 	// Execute onMount hooks
 	if err := subApp.hooks.executeOnMountHooks(grp.app); err != nil {
@@ -278,6 +303,26 @@ func (o domainOwner) supersedes(plainDepth int, plain *App) bool {
 // appHasErrorHandler is the setting a request inherits from the domain mounts
 // it was reached through.
 func appHasErrorHandler(app *App) bool { return app.configured.ErrorHandler != nil }
+
+// hasCustomErrorHandler reports whether the app or one mounted on it configures an ErrorHandler.
+// It reads the mounts ErrorHandler resolves from, appListKeys rather than a range over the map.
+func (app *App) hasCustomErrorHandler() bool {
+	if appHasErrorHandler(app) {
+		return true
+	}
+	for _, prefix := range app.mountFields.appListKeys {
+		if appHasErrorHandler(app.mountFields.appList[prefix]) {
+			return true
+		}
+	}
+	for i := range app.mountFields.domainAppList {
+		mount := &app.mountFields.domainAppList[i]
+		if appHasErrorHandler(mount.app) || slices.ContainsFunc(mount.ancestors, appHasErrorHandler) {
+			return true
+		}
+	}
+	return false
+}
 
 // domainMountRender resolves what a domain mount contributes to a render: the
 // nearest app configuring a view engine, and the layout of the nearest app at
@@ -343,15 +388,18 @@ func domainMountConfig(owner domainOwner, want func(*App) bool) *App {
 // and among equally deep ones the first registered, matching the order their
 // routes are matched in.
 func (app *App) domainMountOwner(c Ctx) domainOwner {
-	// The app the route that ran was mounted from, if it was mounted at all.
-	// Its mount still has to match the request: a domain-wrapped handler that
-	// declined the host left the route it belongs to as the one that ran, and
-	// that app served nothing.
-	routeApp := app.routeOwner(c.Route())
+	// The app the route that ran was mounted from, if it was mounted at all and
+	// served the request: a domain-wrapped handler that declined the host left
+	// the route it belongs to as the one that ran, and that app served nothing.
+	route := c.Route()
+	routeApp := app.routeOwner(route)
+	if routeApp != nil && !route.servesHost(c) {
+		routeApp = nil
+	}
 
 	var owner, byRoute domainOwner
 
-	detectionPath, path := c.getDetectionPath(), c.Path()
+	detectionPath, path := c.getDetectionPath(), c.getPath()
 
 	for i := range app.mountFields.domainAppList {
 		mount := &app.mountFields.domainAppList[i]
@@ -377,10 +425,10 @@ func (app *App) domainMountOwner(c Ctx) domainOwner {
 	}
 
 	// A route that names an app none of these mounts describe was served by an
-	// ordinary mount, or by one whose host these patterns reject. Either way
-	// this request is not a domain mount's to answer for, and only one that ran
-	// no mounted route at all — a 404, or an error raised above them — is left
-	// to the mount covering its path.
+	// ordinary mount, and this request is not a domain mount's to answer for.
+	// Only one that no mounted route served (a 404, an error raised above
+	// them, or one the routes of another host's mount declined) is left to the
+	// mount covering its path.
 	if routeApp != nil {
 		return domainOwner{}
 	}
@@ -560,20 +608,22 @@ func (app *App) domainMountsSnapshot() []domainMountedApp {
 	return slices.Clone(app.mountFields.domainAppList)
 }
 
-// mountCoversPath reports whether a mount registered at mountPath covers path.
+// mountCoversPath reports whether a mount registered at mountPath covers a
+// request the router matched by detectionPath.
 //
-// Both sides are put through this app's routing rules first: an app list is
-// keyed by the path the caller spelled, so on a case-insensitive app a mount
-// registered as "/API" has to cover a request for "/api/x" the same way its
-// routes do. A parametric mount path is matched literally here — the app list
-// keeps no parsed form of its keys.
-func (app *App) mountCoversPath(mountPath, path string) bool {
-	if mountPath == "" {
+// Only the mount path is a pattern and goes through this app's routing rules:
+// an app list is keyed by the path the caller spelled, so on a case-insensitive
+// app a mount registered as "/API" has to cover a request for "/api/x" the same
+// way its routes do. A backslash in detectionPath is a byte, not an escape. A
+// parametric mount path covers nothing here: the app list keeps no parsed form
+// of its keys.
+func (app *App) mountCoversPath(mountPath, detectionPath string) bool {
+	if mountPath == "" || findNextParamPosition(mountPath) != -1 {
 		return false
 	}
 
 	return strings.HasPrefix(
-		utils.AddTrailingSlashString(app.normalizePath(path)),
+		utils.AddTrailingSlashString(detectionPath),
 		utils.AddTrailingSlashString(app.normalizePath(mountPath)),
 	)
 }
@@ -662,7 +712,9 @@ func (app *App) appendDomainMounts(dst, mounts []domainMountedApp, prefix string
 		// ancestors are the apps between it and them, and it is the outermost.
 		ancestors := append([]*App{owner}, mount.ancestors...)
 
-		moved := app.newDomainMount(mount.app, getGroupPath(prefix, mount.pattern), mount.matchers, ancestors, mount.declared)
+		// collectSubApps runs under app's lock: the RegexHandler calls wait for the startup to release it.
+		deferring := &deferringRegexHandler{handler: app.config.RegexHandler, pending: &app.mountFields.deferredConstraints}
+		moved := app.newDomainMount(mount.app, getGroupPath(prefix, mount.pattern), mount.matchers, ancestors, mount.declared, deferring)
 		dst = addDomainMount(dst, &moved)
 	}
 
@@ -710,32 +762,61 @@ func (app *App) mountStartupProcess() {
 	if app.hasMountedApps() {
 		app.collectSubApps()
 		// adds the routes of the sub-apps to the current application.
-		app.mountFields.subAppsRoutesAdded.Do(func() {
-			app.processSubAppsRoutes()
-		})
+		app.expandMounts()
 	}
 }
 
-// collectSubApps gathers the sub-apps mounted at any depth into appList. It runs once.
+// expandMounts puts the routes of the apps mounted on app into its stack, in the place
+// of their mounts, for the mounts registered since it last did.
+//
+// It used to do so once per app. A mount registered on an app that had been started, by
+// itself or by an app it was mounted on, then stayed in the stack as it was: its routes
+// were never served, and the next app to mount this one copied the mount without the app
+// it stands for (copyRoute leaves the group behind) and failed on it with a nil pointer
+// dereference when it started.
+func (app *App) expandMounts() {
+	fields := app.mountFields
+	fields.expanding.Lock()
+	defer fields.expanding.Unlock()
+
+	// Noted once the routes are in: a start that failed halfway is finished by the next
+	// one, and a mount registered meanwhile is one for the next one too.
+	if registered := fields.mounts.Load(); registered != fields.expanded {
+		app.processSubAppsRoutes()
+		fields.expanded = registered
+	}
+}
+
+// collectSubApps gathers the sub-apps mounted at any depth into appList, and sorts its
+// keys, for the mounts registered since it last did: an app that was started, or that
+// rendered a view, still takes in the error handlers and the views of what is mounted
+// on it afterwards. The caller holds app.mutex.
 func (app *App) collectSubApps() {
 	if !app.hasMountedApps() {
 		return
 	}
-	app.mountFields.subAppsProcessed.Do(func() {
-		app.appendSubAppLists(app.mountFields.appList)
-		app.mountFields.appListKeysOnce.Do(app.generateAppListKeys)
-	})
+	registered := app.mountFields.mounts.Load()
+	if registered == app.mountFields.collected {
+		return
+	}
+
+	app.appendSubAppLists(app.mountFields.appList)
+	// The keys are generated here from now on, not by the first Render, which only
+	// generates them for an app nothing was mounted on.
+	app.mountFields.appListKeysOnce.Do(func() {})
+	app.generateAppListKeys()
+	app.mountFields.collected = registered
 }
 
 // generateAppListKeys generates app list keys for Render, should work after appendSubAppLists
 func (app *App) generateAppListKeys() {
+	keys := make([]string, 0, len(app.mountFields.appList))
 	for key := range app.mountFields.appList {
-		app.mountFields.appListKeys = append(app.mountFields.appListKeys, key)
+		keys = append(keys, key)
 	}
 
-	sort.Slice(app.mountFields.appListKeys, func(i, j int) bool {
-		return len(app.mountFields.appListKeys[i]) < len(app.mountFields.appListKeys[j])
-	})
+	sort.Slice(keys, func(i, j int) bool { return len(keys[i]) < len(keys[j]) })
+	app.mountFields.appListKeys = keys
 }
 
 // appendSubAppLists supports nested for sub apps
@@ -772,15 +853,83 @@ func (app *App) appendSubAppLists(appList map[string]*App, parent ...string) {
 	}
 }
 
+// expandMountsOfMounted expands the mounts of a mounted app, for the mounts registered since it last
+// did, under its lock, taken before expandMounts' as in the app's own startup, so a parent expanding it
+// cannot deadlock against it starting by itself. It returns the automatic HEAD routes the expansion
+// created, whose hooks the caller fires unlocked.
+func (app *App) expandMountsOfMounted() ([]subAppTwins, []*deferredConstraint) {
+	app.mutex.Lock()
+	defer app.mutex.Unlock()
+	app.expandMounts()
+	return app.takeCreatedTwinsLocked(), app.takeDeferredConstraintsLocked()
+}
+
+// takeDeferredConstraintsLocked hands over the regex() matchers parsed while expanding mounts, to be compiled unlocked.
+func (app *App) takeDeferredConstraintsLocked() []*deferredConstraint {
+	pending := app.mountFields.deferredConstraints
+	app.mountFields.deferredConstraints = nil
+	return pending
+}
+
+// takeCreatedTwinsLocked hands over the HEAD routes created for mounted apps while expanding mounts.
+func (app *App) takeCreatedTwinsLocked() []subAppTwins {
+	twins := app.mountFields.createdTwins
+	app.mountFields.createdTwins = nil
+	return twins
+}
+
+// mountedRoutesOf snapshots, under the sub-app's lock, the routes of method the sub-app brings to app.
+// The lock is released even if cloning a route panics.
+func (app *App) mountedRoutesOf(subApp *App, method string) []mountedRoute {
+	subApp.mutex.Lock()
+	defer subApp.mutex.Unlock()
+
+	subAppRoutes := subApp.routesForMethod(method)
+	// A sub-app that registers no automatic HEAD routes of its own
+	// must not be given them here either: its middleware is
+	// registered for the methods it serves, and a HEAD route
+	// synthesized from the GET one would run without it. An app that
+	// turned them off takes none from the apps mounted into it either:
+	// a guard it registered with Get has no HEAD companion to run in front.
+	skipsAutoHead := app.config.DisableHeadAutoRegister ||
+		subApp.config.DisableHeadAutoRegister || subApp.methodInt(MethodHead) < 0
+	sources := make([]mountedRoute, 0, len(subAppRoutes))
+	for _, subAppRoute := range subAppRoutes {
+		// A sub-app started before it was mounted carries its automatic HEAD routes already.
+		if skipsAutoHead && subAppRoute.autoHead {
+			continue
+		}
+
+		owner := subApp.routeOwner(subAppRoute)
+		if owner == nil {
+			owner = subApp
+		}
+
+		sources = append(sources, mountedRoute{
+			clone:        app.copyRoute(subAppRoute),
+			owner:        owner,
+			constraints:  slices.Clone(subApp.routeConstraintsFor(subAppRoute)),
+			skipAutoHead: skipsAutoHead || subApp.skipsAutoHeadFor(subAppRoute),
+		})
+	}
+	return sources
+}
+
 // processSubAppsRoutes adds routes of sub-apps recursively when the server is started
 func (app *App) processSubAppsRoutes() {
 	var handlersCount uint32
+	// The routes go into a copy of the stack, which replaces the stack once every mount is
+	// in: a start that fails on the way, as a hook can make it, leaves the stack as it was
+	// for the next one to start over from. Left half in, a mount whose GET routes were in
+	// and whose HEAD routes were not had its GET routes given automatic HEAD routes by the
+	// next start, and then its own HEAD routes beside them.
+	stacks := slices.Clone(app.stack)
 	// Iterate over the stack of the parent app
-	for m := range app.stack {
+	for m := range stacks {
 		// Iterate over each route in the stack
-		stackLen := len(app.stack[m])
+		stackLen := len(stacks[m])
 		for i := 0; i < stackLen; i++ {
-			route := app.stack[m][i]
+			route := stacks[m][i]
 			// Check if the route has a mounted app
 			if !route.mount {
 				if !route.use || (route.use && m == 0) {
@@ -792,91 +941,71 @@ func (app *App) processSubAppsRoutes() {
 			// Prepared here, not from appList, which keeps one app per prefix; its own HEAD
 			// routes come first, so a flattened child's HEAD route cannot stand in for them.
 			subApp := route.group.app
-			subApp.ensureAutoHeadRoutes()
-			if subApp.hasMountedApps() {
-				subApp.mountFields.subAppsRoutesAdded.Do(subApp.processSubAppsRoutes)
+			if created := subApp.ensureAutoHeadRoutes(); len(created) > 0 {
+				app.mountFields.createdTwins = append(app.mountFields.createdTwins, subAppTwins{app: subApp, twins: created})
 			}
+			// Every mount of the app, also one registered since it was last started: its
+			// routes are copied below without the apps their mounts stand for.
+			nestedTwins, nestedRegexes := subApp.expandMountsOfMounted()
+			app.mountFields.createdTwins = append(app.mountFields.createdTwins, nestedTwins...)
+			app.mountFields.deferredConstraints = append(app.mountFields.deferredConstraints, nestedRegexes...)
 
 			// Read the sub-app's routes by method rather than by stack index:
 			// an app is free to configure its own RequestMethods, and the two
 			// tables then neither line up nor have to be the same length.
-			subAppRoutes := route.group.app.routesForMethod(app.method(m))
-
-			// The sub-app's routes are about to be re-parsed against this app,
-			// so its constraints have to be resolvable here too.
-			app.customConstraints = mergeCustomConstraints(app.customConstraints, route.group.app.customConstraints)
-
-			// A sub-app that registers no automatic HEAD routes of its own
-			// must not be given them here either: its middleware is
-			// registered for the methods it serves, and a HEAD route
-			// synthesized from the GET one would run without it. An app that
-			// turned them off takes none from the apps mounted into it either:
-			// a guard it registered with Get has no HEAD companion to run in front.
-			skipsAutoHead := app.config.DisableHeadAutoRegister ||
-				route.group.app.config.DisableHeadAutoRegister || route.group.app.methodInt(MethodHead) < 0
+			// Locks are taken parent first, then sub-app, and released before the routes are re-parsed.
+			sources := app.mountedRoutesOf(subApp, app.method(m))
 
 			// Create a slice to hold the sub-app's routes
-			subRoutes := make([]*Route, 0, len(subAppRoutes))
+			subRoutes := make([]*Route, len(sources))
 
-			// Iterate over the sub-app's routes
-			for _, subAppRoute := range subAppRoutes {
-				// A sub-app started before it was mounted carries its automatic HEAD routes already.
-				if skipsAutoHead && subAppRoute.autoHead {
-					continue
+			for j := range sources {
+				source := &sources[j]
+				if source.clone.autoHead {
+					app.holdsAutoHead = true
 				}
-				// Clone the sub-app's route
-				subAppRouteClone := app.copyRoute(subAppRoute)
 
 				// The prefix is this app's, and may name a constraint only this
 				// app knows; the route brings the constraints of the apps that
 				// composed its path, and those win where a name is defined
 				// twice. Kept per route: two apps mounted side by side can name
 				// one constraint differently, and neither binds the other.
-				constraints := mergeCustomConstraints(
-					slices.Clone(route.group.app.routeConstraintsFor(subAppRoute)),
-					app.customConstraints,
-				)
+				constraints := mergeCustomConstraints(source.constraints, app.customConstraints)
 
 				// The prefix is parsed again, so it has to be the pattern as written:
 				// route.path lost the case and escapes parameters are read from.
-				app.addPrefixToRoute(route.Path, subAppRouteClone, route.group.app.config.RegexHandler, constraints...)
-				app.markRouteConstraints(subAppRouteClone, constraints)
+				// The sub-app's RegexHandler is user code and this app's lock is held: compile its patterns later.
+				deferring := &deferringRegexHandler{handler: subApp.config.RegexHandler, pending: &app.mountFields.deferredConstraints}
+				app.addPrefixToRoute(route.Path, source.clone, deferring, route.routeParser.paramConstraints(), constraints...)
+				app.markRouteConstraints(source.clone, constraints)
 
 				// Carry the sub-app's stance on automatic HEAD routes over to
 				// the clone, so this app's own routes at the same path keep
 				// theirs and the sub-app's descendants keep skipping.
-				if skipsAutoHead || route.group.app.skipsAutoHeadFor(subAppRoute) {
-					app.markSkipAutoHead(subAppRouteClone)
+				if source.skipAutoHead {
+					app.markSkipAutoHead(source.clone)
 				}
-
-				// Carry the app each route came from over as well. The sub-app
-				// here is the wrapper the domain router built when the mount is
-				// a domain one, and the apps behind it are the ones whose config
-				// has to answer; an ordinary mount is its own routes' owner.
-				owner := route.group.app.routeOwner(subAppRoute)
-				if owner == nil {
-					owner = route.group.app
-				}
-				app.markRouteOwner(subAppRouteClone, owner)
+				app.markRouteOwner(source.clone, source.owner)
 
 				// Add the cloned sub-app's route to the slice of sub-app routes
-				subRoutes = append(subRoutes, subAppRouteClone)
+				subRoutes[j] = source.clone
 			}
 
 			// Insert the sub-app's routes into the parent app's stack
-			newStack := make([]*Route, len(app.stack[m])+len(subRoutes)-1)
-			copy(newStack[:i], app.stack[m][:i])
+			newStack := make([]*Route, len(stacks[m])+len(subRoutes)-1)
+			copy(newStack[:i], stacks[m][:i])
 			copy(newStack[i:i+len(subRoutes)], subRoutes)
-			copy(newStack[i+len(subRoutes):], app.stack[m][i+1:])
-			app.stack[m] = newStack
+			copy(newStack[i+len(subRoutes):], stacks[m][i+1:])
+			stacks[m] = newStack
 
 			i--
 
 			// Mark the parent app's routes as refreshed
-			app.hasRoutesRefreshed = true
-			// update stackLen after appending subRoutes to app.stack[m]
-			stackLen = len(app.stack[m])
+			app.routesChanged()
+			// update stackLen after appending subRoutes to the stack
+			stackLen = len(stacks[m])
 		}
 	}
+	app.stack = stacks
 	atomic.StoreUint32(&app.handlersCount, handlersCount)
 }

@@ -9,7 +9,6 @@ package fiber
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"encoding/xml"
@@ -18,11 +17,11 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/http/httputil"
 	"os"
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -31,12 +30,14 @@ import (
 
 	"github.com/gofiber/fiber/v3/binder"
 	"github.com/gofiber/fiber/v3/internal/errorreplay"
+	"github.com/gofiber/fiber/v3/internal/memconn"
 	"github.com/gofiber/fiber/v3/internal/nilerror"
+	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/log"
 )
 
 // Version of current fiber package
-const Version = "3.7.0"
+const Version = "3.8.0"
 
 // Handler defines a function to serve HTTP requests.
 type Handler = func(Ctx) error
@@ -81,14 +82,24 @@ type App struct {
 	configured Config
 	// Ctx pool
 	pool sync.Pool
+
+	docTarget[Router]
 	// Fasthttp server
 	server *fasthttp.Server
 	// Converts byte slice to a string
 	toString func(b []byte) string
 	// Hooks
-	hooks *Hooks
-	// Latest route & group
-	latestRoute *Route
+	hooks      *Hooks
+	regEntries map[uint64][]*Route
+	// regGroups is the group each registration was made through, which names its routes even after a
+	// later registration through another group merged into them. Guarded by mutex.
+	regGroups map[uint64]*Group
+	// pendingRouteHooks are automatic HEAD routes whose OnRoute hooks have not run because an earlier one
+	// failed. Guarded by mutex.
+	pendingRouteHooks []*Route
+	// entryRegs is the reverse of regEntries for the registrations that merged into a route after the one that
+	// filed it, whose id the route holds itself; most routes have none. Guarded by mutex.
+	entryRegs map[*Route][]uint64
 	// newCtxFunc
 	newCtxFunc func(app *App) CustomCtx
 	// TLS handler
@@ -102,6 +113,11 @@ type App struct {
 	// headerHook is the HeaderReceived callback hookHeaderReceived installed, kept
 	// to tell it from one set since
 	headerHook func(*fasthttp.RequestHeader) fasthttp.RequestConfig
+	// connStateHook is the ConnState callback hookConnState installed, as headerHook
+	connStateHook func(net.Conn, fasthttp.ConnState)
+	// runs are the runs of Listen, Listener and the prefork processes that have not
+	// returned yet (see gracefulRun); every shutdown drains them. Guarded by mutex.
+	runs map[*gracefulRun]struct{}
 	// Route stack divided by HTTP methods
 	stack [][]*Route
 	// customConstraints is a list of external constraints
@@ -120,23 +136,40 @@ type App struct {
 	// method, rebuilt with the tree (see routeTree in router.go). Held by
 	// pointer so a rebuild publishes each method's tree in one store.
 	treeIndex []*routeTree
+	// routeNames is the first route of each name in the stack the tree was built
+	// from, which is the one GetRoute answers with, or nil since the stack or a
+	// name changed: GetRoute then reads the stack. See indexRouteNames.
+	routeNames atomic.Pointer[map[string]*Route]
+	// shutdowns is the channel ShutdownSignal returns
+	shutdowns shutdownSignal
 	// Precomputed unmatched-route indexes, rebuilt with the tree (router_skip.go)
 	skip             skipRouteIndex
 	autoHeadRouteID  uint64
 	autoHeadStackLen int
+	latestRegID      uint64
+	routesRevision   atomic.Uint64
+	// holdsAutoHead is set once an automatic HEAD route was placed in the stack: until
+	// then there is none for a HEAD registration to replace (pruneAutoHeadRouteLocked).
+	holdsAutoHead bool
 	// sendfilesMutex is a mutex used for sendfile operations
 	sendfilesMutex sync.RWMutex
 	mutex          sync.Mutex
+	// startupMutex makes a start wait for one in progress to finish parsing its routes, the user code it defers
+	// past the router lock included, so no start returns while route constraints are still being settled. It is
+	// taken before mutex and never held while hooks run.
+	startupMutex sync.Mutex
 	// Amount of registered handlers
 	handlersCount uint32
 	// contains the information if the route stack has been changed to build the optimized tree
 	hasRoutesRefreshed bool
-	connStateHooked    bool
 	// hasCustomCtx tracks whether app uses a custom context implementation
 	hasCustomCtx bool
 	// hasParamRoutes tracks whether any route consults the per-request slash
 	// count (rebuilt with the tree); when false the count is skipped entirely
 	hasParamRoutes bool
+	// shutdownPending is set by a shutdown that found no run to drain, and taken by
+	// the next run, which then returns without serving. Guarded by mutex.
+	shutdownPending bool
 }
 
 type viewsLockKey struct {
@@ -168,7 +201,8 @@ func (s *viewsLockStore) get(views Views) *sync.RWMutex {
 	case reflect.Pointer, reflect.Chan, reflect.Func, reflect.Map, reflect.Slice, reflect.UnsafePointer:
 		key.ptr = viewValue.Pointer()
 	default:
-		if viewValue.Type().Comparable() {
+		// The value, not its type: hashing a struct whose interface field holds a map panics.
+		if viewValue.Comparable() {
 			key.view = views
 		}
 	}
@@ -350,6 +384,10 @@ type Config struct { //nolint:govet // Aligning the struct fields is not necessa
 
 	// CompressedFileSuffixes adds suffix to the original file name and
 	// tries saving the resulting compressed file under the new file name.
+	// Only the gzip, br and zstd keys are allowed; missing or empty entries
+	// fall back to the defaults. Any other key, a suffix that is only
+	// whitespace or contains a path separator or "..", or two suffixes that
+	// are equal case-insensitively make New panic.
 	//
 	// Default: map[string]string{"gzip": ".fiber.gz", "br": ".fiber.br", "zstd": ".fiber.zst"}
 	CompressedFileSuffixes map[string]string `json:"compressed_file_suffixes"`
@@ -364,9 +402,9 @@ type Config struct { //nolint:govet // Aligning the struct fields is not necessa
 
 	// GETOnly rejects every method except GET and HEAD if set to true.
 	// This option is useful as anti-DoS protection for servers
-	// accepting only GET requests. The request size is limited
-	// by ReadBufferSize if GETOnly is set. A rejected request gets 405 with
-	// "Allow: GET, HEAD", and no middleware runs for it.
+	// accepting only GET requests. It refuses methods only: the body of a
+	// GET or HEAD is still read up to BodyLimit. A rejected request gets 405
+	// with "Allow: GET, HEAD", and no middleware runs for it.
 	//
 	// Default: false
 	GETOnly bool `json:"get_only"`
@@ -592,7 +630,9 @@ type Config struct { //nolint:govet // Aligning the struct fields is not necessa
 	// Compiled matchers are reused across requests, so the returned value must
 	// be safe for concurrent use. Fiber may invoke RegexHandler more than once
 	// per route while parsing raw and normalized route patterns during
-	// registration.
+	// registration. When an app starts, the routes of the apps mounted on it
+	// are compiled again after its router lock is released, so the handler
+	// may call App methods such as GetRoutes or RegisterCustomConstraint.
 	//
 	// Example with standard library (default):
 	//     import "regexp"
@@ -728,6 +768,45 @@ func asFiberError(err error) (*Error, bool) {
 	return target, matched
 }
 
+// normalizeCompressedFileSuffixes fills the suffixes fasthttp needs from
+// Fiber's defaults and validates the configured ones. fasthttp silently
+// replaces a map that misses gzip, br or zstd, or repeats a suffix, with its
+// global defaults, which turns a partial configuration into a no-op.
+func normalizeCompressedFileSuffixes(configured map[string]string) (map[string]string, error) {
+	suffixes := map[string]string{
+		"gzip": ".fiber.gz",
+		"br":   ".fiber.br",
+		"zstd": ".fiber.zst",
+	}
+	for encoding, suffix := range configured {
+		if _, ok := suffixes[encoding]; !ok {
+			return nil, fmt.Errorf("fiber: CompressedFileSuffixes key %q is not supported; fasthttp reads only the gzip, br and zstd suffixes", encoding)
+		}
+		if suffix == "" {
+			continue
+		}
+		suffix = utils.TrimSpace(suffix)
+		if suffix == "" {
+			return nil, fmt.Errorf("fiber: CompressedFileSuffixes[%q] is only whitespace", encoding)
+		}
+		if strings.ContainsAny(suffix, "/\\") || strings.Contains(suffix, "..") {
+			return nil, fmt.Errorf("fiber: CompressedFileSuffixes[%q] is %q; a suffix must not contain a path separator or \"..\"", encoding, suffix)
+		}
+		suffixes[encoding] = suffix
+	}
+	encodings := []string{"gzip", "br", "zstd"}
+	for i, first := range encodings {
+		for _, second := range encodings[i+1:] {
+			// strings.EqualFold, not a lowercased map key: the suffixes may
+			// differ outside ASCII, and utils.ToLower folds ASCII only.
+			if strings.EqualFold(suffixes[first], suffixes[second]) {
+				return nil, fmt.Errorf("fiber: CompressedFileSuffixes for %q and %q are both %q; the gzip, br and zstd suffixes must be different", first, second, suffixes[second])
+			}
+		}
+	}
+	return suffixes, nil
+}
+
 // New creates a new Fiber named instance.
 //
 //	app := fiber.New()
@@ -743,10 +822,10 @@ func New(config ...Config) *App {
 		// Create config
 		config:        Config{},
 		toString:      utils.UnsafeString,
-		latestRoute:   &Route{},
 		customBinders: []CustomBinder{},
 		sendfiles:     []*sendFileStore{},
 	}
+	app.docTarget = docTarget[Router]{app: app, self: app}
 
 	// Create Ctx pool
 	app.pool = sync.Pool{
@@ -794,13 +873,11 @@ func New(config ...Config) *App {
 	if app.config.WriteBufferSize <= 0 {
 		app.config.WriteBufferSize = DefaultWriteBufferSize
 	}
-	if app.config.CompressedFileSuffixes == nil {
-		app.config.CompressedFileSuffixes = map[string]string{
-			"gzip": ".fiber.gz",
-			"br":   ".fiber.br",
-			"zstd": ".fiber.zst",
-		}
+	suffixes, err := normalizeCompressedFileSuffixes(app.config.CompressedFileSuffixes)
+	if err != nil {
+		panic(err)
 	}
+	app.config.CompressedFileSuffixes = suffixes
 
 	if app.config.Immutable {
 		app.toString = toStringImmutable
@@ -936,7 +1013,9 @@ func (app *App) setCtxFunc(function func(app *App) CustomCtx) {
 
 // RegisterCustomConstraint allows to register custom constraint.
 func (app *App) RegisterCustomConstraint(constraint CustomConstraint) {
+	app.mutex.Lock()
 	app.customConstraints = append(app.customConstraints, constraint)
+	app.mutex.Unlock()
 }
 
 // RegisterCustomBinder Allows to register custom binders to use as Bind().Custom("name").
@@ -1016,67 +1095,101 @@ func (app *App) SetTLSHandler(tlsHandler *TLSHandler) {
 // Name Assign name to specific route.
 func (app *App) Name(name string) Router {
 	app.mutex.Lock()
-	defer app.mutex.Unlock()
+	named := app.nameRegistrationLocked(app.latestRegID, name)
+	app.mutex.Unlock()
 
-	hosts := matchersKey(app.latestRoute.hosts)
-
-	for _, routes := range app.stack {
-		for _, route := range routes {
-			// The shared registration id covers every method of a multi-method
-			// Add, and only those: matching on the method as well would rename
-			// an older route that merely shares the path, and would do it only
-			// when the registration happened to finish on that method. It is
-			// latestID rather than id because a method whose route the
-			// registration merged into keeps the id of the registration that
-			// created it.
-			isMethodValid := route.latestID == app.latestRoute.latestID ||
-				app.latestRoute.use ||
-				(app.latestRoute.Method == MethodGet && route.Method == MethodHead)
-
-			// The path alone does not make it the same route: another Domain
-			// pattern can serve it too, under a name of its own.
-			if route.Path == app.latestRoute.Path && isMethodValid && matchersKey(route.hosts) == hosts {
-				route.Name = name
-				if route.group != nil {
-					route.Name = route.group.name + route.Name
-				}
-			}
-		}
-	}
-
-	if err := app.hooks.executeOnNameHooks(app.latestRoute); err != nil {
-		panic(err)
-	}
-
+	app.fireOnNameHooks(named)
 	return app
 }
 
 // GetRoute Get route by name
 func (app *App) GetRoute(name string) Route {
-	for _, routes := range app.stack {
-		for _, route := range routes {
-			if route.Name == name {
-				return *route
-			}
-		}
+	if route := app.namedRoute(name); route != nil {
+		return *route
 	}
 
 	return Route{}
 }
 
+// namedRoute returns the first route named name, in the order of the methods and then
+// of registration, or nil. The route is the app's own: GetRoute hands out a copy.
+//
+// Reading the stack for it visited every route of every method in front of the one
+// it found, on each Redirect().Route and each GetRouteURL of a request: 1 µs for a
+// POST route of an app with a thousand GET routes, where the index answers in 25 ns.
+// The index only says where to look: a route it names is checked for the name, and a
+// name it does not hold is looked up in the stack, so a name it was not built with
+// is still found.
+func (app *App) namedRoute(name string) *Route {
+	if names := app.routeNames.Load(); names != nil {
+		if route := (*names)[name]; route != nil && route.Name == name {
+			return route
+		}
+	}
+
+	for _, routes := range app.stack {
+		for _, route := range routes {
+			if route.Name == name {
+				return route
+			}
+		}
+	}
+
+	return nil
+}
+
+// indexRouteNames publishes the routes GetRoute answers with, by name: for each name
+// the first route of the stack that carries it. buildTree calls it, so the index is of
+// the stack the tree was built from, and whatever changes that stack, or a name, takes
+// the index down until the tree is built again (see routesChanged and Name). The caller
+// holds app.mutex.
+func (app *App) indexRouteNames() {
+	names := make(map[string]*Route)
+	for _, routes := range app.stack {
+		for _, route := range routes {
+			if route.Name == "" {
+				continue
+			}
+			if _, named := names[route.Name]; !named {
+				names[route.Name] = route
+			}
+		}
+	}
+	app.routeNames.Store(&names)
+}
+
+// routesChanged notes that the stack is no longer the one the tree was built from: the
+// next buildTree builds it again, GetRoute reads the stack until then, and RoutesRevision
+// moves on. The caller holds app.mutex.
+func (app *App) routesChanged() {
+	app.hasRoutesRefreshed = true
+	app.routeNames.Store(nil)
+	app.bumpRoutesRevision()
+}
+
 // GetRoutes Get all routes. When filterUseOption equal to true, it will filter the routes registered by the middleware.
+// The returned routes are copies; Handlers and Params are shared and must not be modified.
 func (app *App) GetRoutes(filterUseOption ...bool) []Route {
-	var rs []Route
 	var filterUse bool
 	if len(filterUseOption) != 0 {
 		filterUse = filterUseOption[0]
 	}
+
+	app.mutex.Lock()
+	defer app.mutex.Unlock()
+
+	n := 0
+	for _, routes := range app.stack {
+		n += len(routes)
+	}
+	rs := make([]Route, 0, n)
 	for _, routes := range app.stack {
 		for _, route := range routes {
 			if filterUse && route.use {
 				continue
 			}
-			rs = append(rs, *route)
+			rs = append(rs, Route{})
+			app.copyRouteInto(&rs[len(rs)-1], route)
 		}
 	}
 	return rs
@@ -1235,10 +1348,10 @@ func (app *App) All(path string, handler any, handlers ...any) Router {
 //	api := app.Group("/api")
 //	api.Get("/users", handler)
 func (app *App) Group(prefix string, handlers ...any) Router {
-	grp := &Group{Prefix: prefix, app: app}
+	grp := newGroup(app, prefix, nil)
 	if len(handlers) > 0 {
 		converted := collectHandlers("group", handlers...)
-		app.register([]string{methodUse}, prefix, grp, converted...)
+		grp.cursor.Store(app.register([]string{methodUse}, prefix, grp, converted...))
 	}
 	if err := app.hooks.executeOnGroupHooks(*grp); err != nil {
 		panic(err)
@@ -1270,10 +1383,7 @@ func (app *App) Group(prefix string, handlers ...any) Router {
 //	    return c.SendString("Hello, " + user)
 //	})
 func (app *App) Domain(host string) Router {
-	return &domainRouter{
-		app:     app,
-		matcher: parseDomainPattern(host),
-	}
+	return newDomainRouter(app, nil, parseDomainPattern(host), 0)
 }
 
 // RouteChain creates a Registering instance that lets you declare a stack of
@@ -1281,7 +1391,7 @@ func (app *App) Domain(host string) Router {
 // scoped to the provided path.
 func (app *App) RouteChain(path string) Register {
 	// Create new route
-	route := &Registering{app: app, path: path}
+	route := newRegistering(app, nil, nil, path)
 
 	return route
 }
@@ -1397,6 +1507,12 @@ func (app *App) HandlersCount() uint32 {
 //	// ...
 //	app.Shutdown()
 //
+// A shutdown that comes before the server serves is not lost, even one right after the go statement
+// above: it stops the Listen and Listener calls that are still starting up, and when none is running, the
+// next one. Such a call finishes its startup and then returns nil, or the error of a startup that
+// failed, serving at most until the OnPreShutdown hooks are done. The next call that takes a shutdown
+// kept for it logs a warning, and a prefork master that takes one returns without spawning children.
+//
 // Shutdown does not close keepalive connections so its recommended to set ReadTimeout to something else than 0.
 func (app *App) Shutdown() error {
 	return app.ShutdownWithContext(context.Background())
@@ -1408,6 +1524,8 @@ func (app *App) Shutdown() error {
 //
 // Make sure the program doesn't exit and waits instead for ShutdownWithTimeout to return.
 //
+// Like Shutdown, it also stops a Listen or Listener call that has not started to serve yet.
+//
 // ShutdownWithTimeout does not close keepalive connections so its recommended to set ReadTimeout to something else than 0.
 func (app *App) ShutdownWithTimeout(timeout time.Duration) error {
 	ctx, cancelFunc := context.WithTimeout(context.Background(), timeout)
@@ -1417,21 +1535,25 @@ func (app *App) ShutdownWithTimeout(timeout time.Duration) error {
 
 // ShutdownWithContext shuts down the server and stops waiting once ctx is done; connections still active are not closed.
 //
-// Make sure the program doesn't exit and waits instead for ShutdownWithTimeout to return.
+// Make sure the program doesn't exit and waits instead for ShutdownWithContext to return.
+//
+// Like Shutdown, it also stops a Listen or Listener call that has not started to serve yet.
 //
 // ShutdownWithContext does not close keepalive connections so its recommended to set ReadTimeout to something else than 0.
 func (app *App) ShutdownWithContext(ctx context.Context) error {
-	return app.runShutdown(ctx, nil)
+	return app.runShutdown(ctx)
 }
 
-// runShutdown is the body of ShutdownWithContext, which passes a nil afterPreHooks. The graceful
-// shutdown of a GracefulContext passes a function that tells its run the server is about to
-// stop accepting, and runShutdown calls it once the OnPreShutdown hooks are done, right before
-// the server is told to stop. A Serve that has not registered its listener by then closes
-// nothing in that shutdown, and the listener of the run finds the news instead.
-func (app *App) runShutdown(ctx context.Context, afterPreHooks func()) error {
+// runShutdown is the body of ShutdownWithContext and of the shutdown a GracefulContext starts.
+// Once the OnPreShutdown hooks are done, right before the server is told to stop, it tells the
+// runs of the app that the server is about to stop accepting (see beginDraining). A Serve that
+// has not registered its listener by then closes nothing in fasthttp's shutdown, and the listener
+// of its run finds the news instead.
+func (app *App) runShutdown(ctx context.Context) error {
 	app.mutex.Lock()
 	server := app.server
+	// A shutdown that begins while a run is alive is that run's, even if another shutdown ends it first.
+	keep := len(app.runs) == 0
 	app.mutex.Unlock()
 
 	if server == nil {
@@ -1448,12 +1570,63 @@ func (app *App) runShutdown(ctx context.Context, afterPreHooks func()) error {
 	// `defer ...(err)` would capture the nil value at registration time.
 	defer func() { app.hooks.executeOnPostShutdownHooks(err) }()
 
-	if afterPreHooks != nil {
-		afterPreHooks()
-	}
+	// Closed after the pre-shutdown hooks, so they can still write to what watches it.
+	app.shutdowns.begin()
+	defer app.shutdowns.end()
+
+	app.beginDraining(keep)
 
 	err = server.ShutdownWithContext(ctx)
 	return err
+}
+
+// ShutdownSignal returns a channel that is closed while a shutdown of the app runs, from the
+// end of its OnPreShutdown hooks until the server has shut down or the shutdown gave up waiting,
+// before its OnPostShutdown hooks. Once no shutdown is in that span, the next call returns a new,
+// open channel. A handler that blocks can watch it to return, as the shutdown waits for every
+// connection. A shutdown of the server alone, such as app.Server().Shutdown(), does not close it.
+func (app *App) ShutdownSignal() <-chan struct{} {
+	return app.shutdowns.wait()
+}
+
+// shutdownSignal counts the shutdowns that run, as calls can overlap, and keeps its
+// channel closed until all of them have returned.
+type shutdownSignal struct {
+	done    chan struct{}
+	running int
+	mu      sync.Mutex
+}
+
+func (s *shutdownSignal) begin() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.running == 0 {
+		close(s.channelLocked())
+	}
+	s.running++
+}
+
+func (s *shutdownSignal) end() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.running--
+	if s.running == 0 {
+		s.done = make(chan struct{})
+	}
+}
+
+func (s *shutdownSignal) wait() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.channelLocked()
+}
+
+// channelLocked makes the channel on first use, so an App built without New has one too.
+func (s *shutdownSignal) channelLocked() chan struct{} {
+	if s.done == nil {
+		s.done = make(chan struct{})
+	}
+	return s.done
 }
 
 // Server returns the underlying fasthttp server
@@ -1509,48 +1682,16 @@ func (app *App) Test(req *http.Request, config ...TestConfig) (*http.Response, e
 		cfg = config[0]
 	}
 
-	// Add Content-Length if not provided with body
-	if req.Body != http.NoBody && req.Header.Get(HeaderContentLength) == "" {
-		// net/http reports a body it cannot size as -1, or as 0 with a body
-		if req.Body != nil && req.ContentLength <= 0 {
-			body, err := io.ReadAll(req.Body)
-			if closeErr := req.Body.Close(); err == nil {
-				err = closeErr
-			}
-			if err != nil {
-				return nil, fmt.Errorf("failed to read request body: %w", err)
-			}
-			req.Body = io.NopCloser(bytes.NewReader(body))
-			req.ContentLength = int64(len(body))
-		}
-		req.Header.Add(HeaderContentLength, utils.FormatInt(req.ContentLength))
-	}
-
-	// Ensure Host header is present in the dump (required by fasthttp)
-	if req.Host == "" {
-		if req.URL != nil && req.URL.Host != "" {
-			req.Host = req.URL.Host
-		} else {
-			req.Host = "localhost"
-		}
-	}
-
-	// Clear RequestURI so DumpRequest writes origin-form request line with
-	// Host header instead of absolute-form URI without Host header.
-	req.RequestURI = ""
-
-	// Dump raw http request
-	dump, err := httputil.DumpRequest(req, true)
+	dump, err := memconn.Dump(req)
 	if err != nil {
-		return nil, fmt.Errorf("failed to dump request: %w", err)
+		return nil, err
 	}
 
 	// Create test connection
 	conn := new(testConn)
 	var served net.Conn = conn
-	if req.TLS != nil {
-		// httptest.NewRequest sets TLS for an https target; serve such a request over TLS.
-		served = &testTLSConn{testConn: conn, state: *req.TLS}
+	if state := memconn.TLSState(req); state != nil {
+		served = &memconn.TLSConn{Conn: conn, State: *state}
 	}
 
 	// Write raw http request
@@ -1559,7 +1700,7 @@ func (app *App) Test(req *http.Request, config ...TestConfig) (*http.Response, e
 	}
 	// prepare the server for the start
 	app.startupProcess()
-	app.hookHeaderReceived()
+	app.hookServer()
 
 	// Serve conn to server
 	channel := make(chan error, 1)
@@ -1676,6 +1817,10 @@ func (app *App) init() *App {
 		app.server.NoDefaultContentType = app.config.DisableDefaultContentType
 		app.server.DisableHeaderNamesNormalizing = app.config.DisableHeaderNormalizing
 		app.server.DisableKeepalive = app.config.DisableKeepalive
+		// A response written while the server shuts down is the last on its connection, and says so: a sender
+		// that intends to close a connection SHOULD send the "close" option (RFC 9112 Section 9.6), without
+		// which the client learns it only when its next request fails.
+		app.server.CloseOnShutdown = true
 		app.server.MaxRequestBodySize = app.config.BodyLimit
 		app.server.NoDefaultServerHeader = app.config.ServerHeader == ""
 		app.server.ReadTimeout = app.config.ReadTimeout
@@ -1733,7 +1878,7 @@ func (app *App) ErrorHandler(ctx Ctx, err error) error {
 	for _, prefix := range app.mountFields.appListKeys {
 		subApp := app.mountFields.appList[prefix]
 
-		if app.mountCoversPath(prefix, ctx.Path()) {
+		if app.mountCoversPath(prefix, ctx.getDetectionPath()) {
 			// Count slashes instead of splitting - more efficient
 			parts := mountDepth(prefix)
 			if mountedPrefixParts <= parts {
@@ -1781,7 +1926,7 @@ const (
 	getOnlyAllow = MethodGet + ", " + MethodHead
 
 	// unsupportedTransferCodingMarker precedes the quoted coding in fasthttp's
-	// error. The ErrUnsupportedTransferEncoding sentinel is not matched: it also
+	// error. The ErrUnsupportedTransferEncoding sentinel it wraps is not enough: it also
 	// covers HTTP/1.0 and repeated fields, which are framing errors and stay 400,
 	// and with Server.SecureErrorLogMessage it stands for every fault, the
 	// coding included, which then stays 400 as well.
@@ -1792,6 +1937,97 @@ const (
 // user for the fasthttp server configuration. It maps a set of fasthttp errors to fiber
 // errors before calling the application's error handler method.
 func (app *App) serverErrorHandler(fctx *fasthttp.RequestCtx, err error) {
+	// fasthttp reports a failed TLS handshake as the read error of a request that never arrived.
+	if state := fctx.TLSConnectionState(); state != nil && !state.HandshakeComplete {
+		return
+	}
+	// Only user code can keep or time out the context, so where none can run fctx is answered in place.
+	if app.answersInPlace(fctx) {
+		app.answerRefusedRequest(fctx, err)
+		return
+	}
+
+	// Bridge until fasthttp's ErrorHandler handles TimeoutError as its Handler does: it releases fctx without that
+	// handling and panics on one a handler timed out, so the chain runs on a RequestCtx of its own such a handler can keep.
+	rctx := new(fasthttp.RequestCtx)
+	rctx.Init2(fctx.Conn(), app.server.Logger, true)
+	rctx.SetRemoteAddr(fctx.RemoteAddr())
+	fctx.Request.CopyTo(&rctx.Request)
+	fctx.Response.CopyTo(&rctx.Response) // with the options the server set
+	// The context the adaptor seeds from a net/http request; the other user values stay on fctx, which Rebind relies on.
+	if ctx := fctx.UserValue(userContextKey); ctx != nil {
+		rctx.SetUserValue(userContextKey, ctx)
+	}
+	app.answerRefusedRequest(rctx, err)
+
+	if timeoutResp := rctx.LastTimeoutErrorResponse(); timeoutResp != nil {
+		timeoutResp.CopyTo(&fctx.Response)
+		return
+	}
+	rctx.Response.CopyTo(&fctx.Response)
+	fctx.Response.ImmediateHeaderFlush = rctx.Response.ImmediateHeaderFlush
+	if rctx.Response.IsBodyStream() {
+		stream := &refusedStream{Reader: rctx.Response.BodyStream(), from: &rctx.Response.Header, to: &fctx.Response.Header}
+		fctx.Response.SetBodyStream(stream, rctx.Response.Header.ContentLength())
+		requesthold.Rebind(rctx, &fctx.Response)
+	}
+	// Only fctx is reset, which closes the request's io.Closer values and waits for a flushed handler.
+	rctx.VisitUserValuesAll(fctx.SetUserValue)
+}
+
+// refusedStream is the body stream of a refused request's answer, moved off the RequestCtx the chain ran on. An adapted
+// net/http handler sets its trailers on that one when the stream ends, so they are handed on to the response written.
+type refusedStream struct {
+	io.Reader
+	from, to *fasthttp.ResponseHeader
+}
+
+func (s *refusedStream) Read(p []byte) (int, error) {
+	n, err := s.Reader.Read(p)
+	if errors.Is(err, io.EOF) {
+		for _, key := range s.from.PeekTrailerKeys() {
+			s.to.DelBytes(key)
+			if s.to.AddTrailerBytes(key) != nil {
+				continue
+			}
+			for _, value := range s.from.PeekAll(string(key)) {
+				s.to.AddBytesV(string(key), value)
+			}
+		}
+	}
+	return n, err //nolint:wrapcheck // io.Reader passes io.EOF through as is
+}
+
+// Close and CloseWithError are each passed on to the stream that has it, as fasthttp calls both on a stream that does.
+func (s *refusedStream) Close() error {
+	if closer, ok := s.Reader.(io.Closer); ok {
+		return closer.Close() //nolint:wrapcheck // the stream's own error
+	}
+	return nil
+}
+
+func (s *refusedStream) CloseWithError(err error) error {
+	if closer, ok := s.Reader.(fasthttp.ReadCloserWithError); ok {
+		return closer.CloseWithError(err)
+	}
+	return nil
+}
+
+// answersInPlace reports whether no user code can run for a request the server refused: no app configures an
+// ErrorHandler, and its method has no routes or route handlers are skipped for it and the app has no Use handler.
+func (app *App) answersInPlace(fctx *fasthttp.RequestCtx) bool {
+	return (app.methodInt(utils.UnsafeString(fctx.Method())) == -1 || (!app.getOnlyRefuses(fctx) && !app.skip.hasUse)) &&
+		!app.hasCustomErrorHandler()
+}
+
+// getOnlyRefuses reports whether GETOnly refuses the method of the request.
+// Asked of the method, not ErrGetOnly, since a header error is reported first.
+func (app *App) getOnlyRefuses(fctx *fasthttp.RequestCtx) bool {
+	return app.server.GetOnly && !fctx.IsGet() && !fctx.IsHead()
+}
+
+// answerRefusedRequest runs the Use chain and the ErrorHandler for a request the server refused with err.
+func (app *App) answerRefusedRequest(fctx *fasthttp.RequestCtx, err error) {
 	// Acquire Ctx with fasthttp request from pool
 	c := app.AcquireCtx(fctx)
 	defer app.ReleaseCtx(c)
@@ -1827,12 +2063,11 @@ func (app *App) serverErrorHandler(fctx *fasthttp.RequestCtx, err error) {
 		err = ErrMethodNotAllowed
 		// A 405 must carry Allow (RFC 9110 §15.5.6).
 		c.Set(HeaderAllow, getOnlyAllow)
-	case errors.Is(err, fasthttp.ErrUnsupportedRequestMethod),
-		strings.HasPrefix(innermostMessage(err), "unsupported http request method"):
-		// The innermost error, not the whole text: the wrappers quote request
-		// bytes, so a malformed trailer could otherwise pick its own status.
-		err = ErrNotImplemented
-	case strings.HasPrefix(innermostMessage(err), unsupportedTransferCodingMarker):
+	case errors.Is(err, fasthttp.ErrUnsupportedRequestMethod):
+		// A method that is not a token makes the request line malformed (RFC 9112 §3).
+		// The parser's message quotes the request, so the answer leaves it out.
+		err = ErrBadRequest
+	case hasMessagePrefix(err, unsupportedTransferCodingMarker):
 		// An unknown transfer coding is a 501, not a 400 (RFC 9112 §6.1).
 		err = ErrNotImplemented
 	case errors.As(err, &timeoutErr) && timeoutErr.Timeout(),
@@ -1850,15 +2085,15 @@ func (app *App) serverErrorHandler(fctx *fasthttp.RequestCtx, err error) {
 		c.Status(fiberErr.Code)
 	}
 
+	// Route handlers never run for a refused request, also not when the ErrorHandler restarts routing.
+	c.setSkipNonUseRoutes(true)
 	// A method GETOnly refuses is not replayed: a Use handler that ends the chain would carry it out.
-	// Asked of the method, not ErrGetOnly, since a header error is reported first.
-	methodRefused := app.server.GetOnly && !fctx.IsGet() && !fctx.IsHead()
-	if !methodRefused && c.getMethodInt() != -1 {
-		c.setSkipNonUseRoutes(true)
-		defer c.setSkipNonUseRoutes(false)
-		// The route never runs, so what the chain leaves is no response for the URL.
+	methodRefused := app.getOnlyRefuses(fctx)
+	// The trailers are dropped as the request handlers drop them, or a header the chain sets is filed with them.
+	if !methodRefused && c.getMethodInt() != -1 && dropTrailers(&fctx.Request) {
+		// What the chain leaves is no response for the URL. The mark stays until the reset, which waits
+		// for a flushed net/http handler that still reads the user values.
 		errorreplay.Mark(fctx)
-		defer errorreplay.Unmark(fctx)
 
 		var nextErr error
 		if d, isDefault := c.(*DefaultCtx); isDefault {
@@ -1869,6 +2104,9 @@ func (app *App) serverErrorHandler(fctx *fasthttp.RequestCtx, err error) {
 
 		if nextErr != nil && !errors.Is(nextErr, ErrNotFound) && !errors.Is(nextErr, ErrMethodNotAllowed) {
 			log.Errorf("serverErrorHandler: middleware traversal failed: %v", nextErr)
+		}
+		if fctx.LastTimeoutErrorResponse() != nil {
+			return // the handler that timed out may still write the response
 		}
 		// Route guards were skipped too: drop the chain's body, which an ErrorHandler calling SendStatus would send.
 		fctx.Response.ResetBody()
@@ -1881,50 +2119,93 @@ func (app *App) serverErrorHandler(fctx *fasthttp.RequestCtx, err error) {
 	}
 }
 
-// innermostMessage returns the text of the error err wraps last, which fasthttp
-// starts with its own words before any bytes of the request it quotes.
-func innermostMessage(err error) string {
-	for {
-		inner := errors.Unwrap(err)
-		if inner == nil {
-			return err.Error()
+// hasMessagePrefix reports whether an error in err's chain starts with prefix.
+// fasthttp starts each text with its own words, so the request bytes it quotes can't match.
+func hasMessagePrefix(err error, prefix string) bool {
+	for ; err != nil; err = errors.Unwrap(err) {
+		if strings.HasPrefix(err.Error(), prefix) {
+			return true
 		}
-		err = inner
 	}
+	return false
 }
 
 // startupProcess Is the method which executes all the necessary processes just before the start of the server.
 func (app *App) startupProcess() {
+	subTwins := app.prepareRoutes()
+
+	// Hooks fire after the lock is released so they may call locking app methods, sub-apps' included.
+	app.fireOnRouteHooks(nil)
+	for _, sub := range subTwins {
+		sub.app.fireOnRouteHooks(nil)
+	}
+}
+
+// prepareRoutes prepares the routes for a start, waiting for another start to have done so, queues the OnRoute
+// notifications of the automatic HEAD routes it created, and returns the mounted apps whose notifications to fire.
+func (app *App) prepareRoutes() []subAppTwins {
+	app.startupMutex.Lock()
+	defer app.startupMutex.Unlock()
+	twins, subTwins, regexes := app.prepareStartup()
+	// Every HEAD route notification is queued first, so a RegexHandler or a hook that fails below leaves the
+	// rest for the next start.
+	for _, sub := range subTwins {
+		sub.app.queueRouteHooks(sub.twins)
+	}
+	app.queueRouteHooks(twins)
+
+	// The RegexHandler and Analyze calls held back while mounts were expanded under the lock, so a bad pattern
+	// still fails the start and the handler may call locking app methods.
+	app.resolveDeferredConstraints(regexes)
+	return subTwins
+}
+
+// prepareStartup does the work of startupProcess under the router lock, released even if that
+// panics, and returns the automatic HEAD routes created for the app and for each mounted app, and the
+// regex() matchers of mounted routes whose RegexHandler call waits for the lock to be released.
+func (app *App) prepareStartup() ([]*Route, []subAppTwins, []*deferredConstraint) {
 	app.mutex.Lock()
 	defer app.mutex.Unlock()
 
 	app.hookConnState()
 	// Collect every mounted app first, nested ones included, so all get their automatic HEAD routes.
 	app.collectSubApps()
-	app.ensureAutoHeadRoutesLocked()
+	twins := app.ensureAutoHeadRoutesLocked()
+	var subTwins []subAppTwins
 	for prefix, subApp := range app.mountFields.appList {
 		if prefix == "" {
 			continue
 		}
-		subApp.ensureAutoHeadRoutes()
+		// Every mounted app is listed, with no new HEAD routes too, so the notifications a failed hook left pending
+		// on it are retried by this start.
+		subTwins = append(subTwins, subAppTwins{app: subApp, twins: subApp.ensureAutoHeadRoutes()})
 	}
 	app.mountStartupProcess()
+	subTwins = append(subTwins, app.takeCreatedTwinsLocked()...)
 
 	// build route tree stack
 	app.buildTree()
+
+	return twins, subTwins, app.takeDeferredConstraintsLocked()
+}
+
+// subAppTwins pairs a mounted app with the HEAD routes created for it at startup.
+type subAppTwins struct {
+	app   *App
+	twins []*Route
 }
 
 // hookConnState makes the server report new and closed connections to the TLS
 // handler, keeping a user ConnState callback. A connection is reported new
 // while it can still say what it wraps, which is what lets its record be found
-// again at close. Idempotent; the caller holds app.mutex.
+// again at close. A callback set since is wrapped in turn, or it would replace
+// the hook for good; the hook itself is left alone. The caller holds app.mutex.
 func (app *App) hookConnState() {
-	if app.connStateHooked || app.server == nil {
+	if app.server == nil || sameConnStateFunc(app.server.ConnState, app.connStateHook) {
 		return
 	}
-	app.connStateHooked = true
 	user := app.server.ConnState
-	app.server.ConnState = func(conn net.Conn, state fasthttp.ConnState) {
+	app.connStateHook = func(conn net.Conn, state fasthttp.ConnState) {
 		// StateHijacked is terminal too: fasthttp never reports StateClosed after
 		// it, so a hijacked connection (every WebSocket upgrade) would strand its
 		// record.
@@ -1944,6 +2225,17 @@ func (app *App) hookConnState() {
 			user(conn, state)
 		}
 	}
+	app.server.ConnState = app.connStateHook
+}
+
+// hookServer runs right before serving, after the OnListen hooks and BeforeServeFunc
+// that startupProcess precedes, so a callback they assign is wrapped too.
+func (app *App) hookServer() {
+	app.mutex.Lock()
+	app.hookConnState()
+	app.mutex.Unlock()
+
+	app.hookHeaderReceived()
 }
 
 // hookHeaderReceived makes the server close the connection after a request that
@@ -1980,4 +2272,81 @@ func (app *App) runOnListenHooks(listenData *ListenData) {
 	if err := app.hooks.executeOnListenHooks(listenData); err != nil {
 		panic(err)
 	}
+}
+
+func (app *App) applyNameToRegistration(regID uint64, name string) {
+	if regID == 0 {
+		return
+	}
+
+	app.mutex.Lock()
+	named := app.nameRegistrationLocked(regID, name)
+	app.mutex.Unlock()
+
+	app.fireOnNameHooks(named)
+}
+
+// nameRegistrationLocked names the entries of regID and returns a snapshot of the last for the OnName hooks.
+func (app *App) nameRegistrationLocked(regID uint64, name string) *Route {
+	named := app.nameRoutesLocked(regID, name)
+	if named == nil {
+		return nil
+	}
+	// The names GetRoute looks up are those of the last buildTree, which this is not one of.
+	app.routeNames.Store(nil)
+	app.bumpRoutesRevision()
+	if len(app.hooks.onName) == 0 {
+		return nil
+	}
+	// Snapshot under the lock: the hook runs without it.
+	return app.copyRoute(named)
+}
+
+func (app *App) fireOnNameHooks(named *Route) {
+	if named == nil {
+		return
+	}
+	if err := app.hooks.executeOnNameHooks(named); err != nil {
+		panic(err)
+	}
+}
+
+// nameRoutesLocked names the entries of regID and the auto-HEAD twin of each GET, returning the last named.
+func (app *App) nameRoutesLocked(regID uint64, name string) *Route {
+	var (
+		gets  []*Route
+		named *Route
+	)
+	// The prefix is the name of the group the registration was made through: a route two groups registered
+	// carries the group of the later one, which is not this registration's when it is the earlier.
+	group, recorded := app.regGroups[regID]
+	setName := func(route *Route) {
+		if !recorded {
+			group = route.group
+		}
+		route.Name = name
+		if group != nil {
+			route.Name = group.name + name
+		}
+	}
+	app.applyToRegIDLocked(regID, func(route *Route) {
+		setName(route)
+		if route.Method == MethodGet && !route.use {
+			gets = append(gets, route)
+		}
+		named = route
+	})
+	if len(gets) == 0 {
+		return named
+	}
+	headIndex := app.methodInt(MethodHead)
+	if headIndex == -1 {
+		return named
+	}
+	for _, get := range gets {
+		if twin := app.autoHeadTwinLocked(headIndex, get); twin != nil {
+			twin.Name = get.Name
+		}
+	}
+	return named
 }

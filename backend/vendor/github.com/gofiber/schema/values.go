@@ -3,6 +3,7 @@ package schema
 import (
 	"errors"
 	"hash/maphash"
+	"mime/multipart"
 	"slices"
 )
 
@@ -11,33 +12,38 @@ import (
 var errValuesLength = errors.New("schema: keys and values differ in length")
 
 const (
-	// maxInlinePairs is how many pairs DecodeValues groups in arrays on its
-	// own stack; more are grouped in slices allocated for the call.
+	// maxInlinePairs is how many pairs DecodeValues groups in arrays on its own
+	// stack. More pairs are grouped in an array of indexPool or, past
+	// maxPooledPairs, in one allocated for the call.
 	maxInlinePairs = 32
-	// maxScanPairs is how many pairs are grouped by comparing each key with
-	// the keys before it rather than through a hash table, which for so few
-	// costs more to hash than to compare.
+	// maxScanPairs is how many pairs are grouped by comparing each key with the
+	// keys before it. For so few, hashing the keys for a table costs more than
+	// comparing them.
 	maxScanPairs = 8
 )
 
-// source is what a decode reads the values of a key from: the map Decode was
-// given, or the pairs DecodeValues was, grouped by key. It is a struct rather
-// than an interface so that a DecodeValues call's index, held on its stack,
-// does not escape through a method call the compiler cannot see into.
+// source is what a decode reads the values of a key from. It holds the map
+// Decode was given, or the pairs DecodeValues was given, grouped by key, and
+// the files whose keys come first among the pairs. It is a struct because the
+// compiler cannot see into a method call on an interface, and a DecodeValues
+// call's index, held on its stack, would escape through one.
 type source struct {
 	m     map[string][]string
 	pairs *pairIndex
+	files map[string][]*multipart.FileHeader
 }
 
-// lookup returns the values of key as far as the required-key and default
-// checks read them, which is whether there are any and what the last one is:
-// all of them from a map, and the last alone from pairs, which saves
-// gathering them. It reports whether src has the key.
+// lookup returns the values of key as far as the required-key checks read them,
+// which is whether there are any and what the last one is. From a map it
+// returns all of them, and from pairs only the last, which saves gathering
+// them. It reports whether src has the key.
 func (src *source) lookup(key string) ([]string, bool) {
 	if src.pairs != nil {
-		if i := src.pairs.find(key); i >= 0 {
+		if i := src.pairs.find(key); i >= src.pairs.files {
 			l := src.pairs.last[i]
 			return src.pairs.values[l : l+1 : l+1], true
+		} else if i >= 0 {
+			return valuesOfFileKey(src.files[key]), true
 		}
 		return nil, false
 	}
@@ -45,54 +51,47 @@ func (src *source) lookup(key string) ([]string, bool) {
 	return v, ok
 }
 
-// hasBytes reports whether src has the key held in key.
-func (src *source) hasBytes(key []byte) bool {
-	if src.pairs != nil {
-		return src.pairs.findBytes(key) >= 0
-	}
-	_, ok := src.m[string(key)]
-	return ok
-}
-
-// pairIndex groups key/value pairs by key without building a map: keys are
-// hashed into an open-addressing table that holds the first pair of each
-// key, or for a few pairs compared with the keys before them, and each pair
-// links to the next with the same key. A key's values are then the values of
-// its pairs, which a single pair or a run of adjacent ones hands out as a
-// subslice of values, and any other pattern gathers into a buffer of the
-// caller's.
+// pairIndex groups key/value pairs by key without building a map. It hashes the
+// keys into an open-addressing table that holds the first pair of each key, or
+// for a few pairs compares each key with the keys before it. Each pair links to
+// the next with the same key. A key's values are the values of its pairs. For a
+// single pair or a run of adjacent ones they are a subslice of values, and for
+// any other pattern they are gathered into a buffer of the caller's.
 //
-// The keys are the request's, so the table hashes them as a Go map would:
-// exactly, as they are grouped, and with a seed drawn per process (see
-// pairSeed), so no choice of keys can pile them onto one slot.
+// The keys come from the request, so the table hashes them as a Go map would,
+// with a seed drawn per process (see pairSeed). It hashes them exactly, as they
+// are grouped. No choice of keys can then pile them onto one slot.
 //
-// DecodeValues sets its slices on it where it lies, and its methods store
-// integers only, into those slices and mask: a slice stored through a pointer
-// to it would count, for the compiler, as a store to the heap, and take the
-// arrays DecodeValues keeps the index in on its stack with it.
+// DecodeValues sets the slices on the pairIndex where it lies, and the methods
+// store only integers, into those slices and mask. If a method stored a slice
+// through its pointer, the compiler would count that as a store to the heap and
+// move the arrays DecodeValues keeps on its stack there too.
 type pairIndex struct {
 	keys, values []string
 	// table holds, for each key, its first pair plus one, so that 0 marks a
-	// free slot; it is a power of two long and at most half full, and nil
-	// for maxScanPairs pairs or fewer
+	// free slot. It is a power of two long and at most half full, and nil for
+	// maxScanPairs pairs or fewer.
 	table []int32
-	// next holds, for each pair, the next pair with the same key plus one,
-	// or 0 for its key's last pair
+	// next holds, for each pair, the next pair with the same key plus one, or 0
+	// for its key's last pair.
 	next []int32
-	// last holds, for a key's first pair, the key's last pair, and -1 for
-	// every other pair
+	// last holds, for a key's first pair, the key's last pair, and -1 for every
+	// other pair.
 	last []int32
 	mask uint64
+	// files is how many pairs, from the first, are the keys of multipart files.
+	// Their values are those valuesOfFileKey gives; see withFileKeys.
+	files int
 }
 
-// pairSeed seeds the hash of pairIndex. A hash an attacker could predict,
-// or one under which distinct keys collide by construction, as keys that
-// differ only in case do under a case-folding hash, would let a request
-// with enough such keys make every insert probe past all the keys before
-// it, quadratic in their number.
+// pairSeed seeds the hash of pairIndex. Without it, an attacker could predict
+// the hash and send enough colliding keys to make every insert probe past all
+// the keys before it, which is quadratic in their number. The same would happen
+// under a hash that makes distinct keys collide by construction, as a
+// case-folding one does for keys that differ only in case.
 var pairSeed = maphash.MakeSeed()
 
-// pairHash is the hash pairIndex keeps key in, and pairHashBytes the same
+// pairHash is the hash pairIndex keeps key under, and pairHashBytes is the same
 // hash of a key held in a byte slice.
 func pairHash(key string) uint64 { return maphash.String(pairSeed, key) }
 
@@ -107,10 +106,10 @@ func indexSize(n int) int {
 	return size
 }
 
-// index fills in the index of the pairs p.keys[i]=p.values[i], kept in
-// p.table, p.next and p.last, which must be zeroed and sized
-// indexSize(len(p.keys)) (or nil, for maxScanPairs pairs or fewer),
-// len(p.keys) and len(p.keys).
+// index fills in the index of the pairs p.keys[i]=p.values[i], kept in p.table,
+// p.next and p.last. All three must be zeroed. p.table must be
+// indexSize(len(p.keys)) long, or nil for maxScanPairs pairs or fewer, and the
+// other two len(p.keys) long.
 func (p *pairIndex) index() {
 	if p.table == nil {
 		p.scan()
@@ -120,8 +119,8 @@ func (p *pairIndex) index() {
 	p.build()
 }
 
-// scan fills in the index of p's pairs, few enough to compare each key with
-// the first pairs before it.
+// scan fills in the index of p's pairs by comparing each key with the first
+// pairs before it, which suits only a few pairs.
 func (p *pairIndex) scan() {
 	keys := p.keys
 	for i, key := range keys {
@@ -206,8 +205,8 @@ func (p *pairIndex) findBytes(key []byte) int {
 }
 
 // group returns the values of the key whose first pair is i, capped at their
-// length: a subslice of values when its pairs are adjacent, else the values
-// appended to scratch.
+// length. They are a subslice of values when the key's pairs are adjacent, and
+// otherwise appended to scratch.
 func (p *pairIndex) group(i int, scratch []string) []string {
 	end := i
 	for n := p.next[end]; n != 0; n = p.next[end] {

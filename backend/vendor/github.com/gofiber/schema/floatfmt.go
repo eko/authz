@@ -16,20 +16,20 @@ const encFloatPrec = 6
 // integer the formatter prints.
 const scaleFixed = 1_000_000
 
-// fastFixedLimit bounds the magnitude the exact-integer path accepts: below
-// it |value|*10^6 stays under 10^18, so the scaled result and a round-up's +1
-// both fit a uint64.
+// fastFixedLimit bounds the magnitude the exact-integer path accepts. Below it,
+// |value|*10^6 stays under 10^18, so the scaled result and a round-up's +1 both
+// fit a uint64.
 const fastFixedLimit = 1e12
 
 // formatFloatFixed is strconv.FormatFloat(f, 'f', encFloatPrec, bitSize).
 //
-// strconv has no Ryū fast path for the 'f' verb with a fixed precision (see
-// the `fmt != 'f'` guard in its ftoa), so every such call runs the
-// multi-precision decimal path. A float's exact value is mant*2^exp, so for
-// exponents in range the printed digits are exactly
-// round-half-to-even(mant*10^6 * 2^exp), which a 128-bit multiply and a shift
-// compute directly; utils.AppendUint then lays down the digits. Inf, NaN and
-// magnitudes outside the fast range fall back to strconv.
+// strconv has no Ryū fast path for the 'f' verb with a fixed precision (see the
+// `fmt != 'f'` guard in its ftoa), so every such call runs the multi-precision
+// decimal path. A float's exact value is mant*2^exp. For exponents in range,
+// the printed digits are exactly round-half-to-even(mant*10^6 * 2^exp), which a
+// 128-bit multiply and a shift compute directly. utils.AppendUint then writes
+// the digits. Inf, NaN and magnitudes outside the fast range fall back to
+// strconv.
 func formatFloatFixed(f float64, bitSize int) string {
 	if bitSize == 32 {
 		// strconv formats the float32 value, which is what the decomposition

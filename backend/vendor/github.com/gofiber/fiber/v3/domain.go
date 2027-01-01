@@ -36,6 +36,7 @@ type domainCheckResult struct {
 
 // domainMatcher holds the parsed domain pattern for matching against request hostnames.
 type domainMatcher struct {
+	pattern    string   // parts joined back with ".", the canonical host form
 	parts      []string // domain parts split by "."
 	paramIdx   []int    // indices of parameter parts
 	paramNames []string // parameter names (without ":")
@@ -129,6 +130,7 @@ func parseDomainPattern(pattern string) domainMatcher {
 			pattern, len(m.paramNames), maxParams))
 	}
 
+	m.pattern = strings.Join(m.parts, ".")
 	return m
 }
 
@@ -260,7 +262,8 @@ func DomainParam(c Ctx, key string, defaultValue ...string) string {
 // router changes; for now callers should be aware that 405 responses may
 // include methods from domain-scoped routes whose host did not match.
 type domainRouter struct {
-	app     *App
+	docTarget[Router]
+
 	group   *Group // non-nil when created from a Group
 	matcher domainMatcher
 }
@@ -331,7 +334,7 @@ func (d *domainRouter) hosts() []domainMatcher {
 
 // servesHost reports whether the request's hostname satisfies every Domain
 // pattern the route is behind, which is whether its handlers run or decline.
-func (r *Route) servesHost(c *DefaultCtx) bool {
+func (r *Route) servesHost(c Ctx) bool {
 	if len(r.hosts) == 0 {
 		return true
 	}
@@ -379,8 +382,7 @@ func (d *domainRouter) Use(args ...any) Router {
 			continue
 		}
 
-		wrapped := d.wrapHandlers(handlers)
-		d.app.registerForHosts(d.hosts(), []string{methodUse}, d.registerPath(prefix), d.registerGroup(), wrapped...)
+		d.remember(d.registerWrapped([]string{methodUse}, d.registerPath(prefix), d.registerGroup(), handlers))
 	}
 
 	// Mark the underlying group so Name() can distinguish between
@@ -436,9 +438,9 @@ func (d *domainRouter) mount(prefix string, subApp *App) Router {
 	wrapperApp.mountFields.hostScopedRoutes = true
 
 	// Clone routes from the sub-app with domain-wrapped handlers. The clone
-	// also collects the constraints of every app it walks, since the wrapper is
-	// what the routes are re-parsed against when the mount is expanded, and
-	// marks the routes of the apps that register no automatic HEAD routes.
+	// records the constraints each route is re-parsed with when the mount is
+	// expanded, and marks the routes of the apps that register no automatic
+	// HEAD routes.
 	d.cloneRoutesForDomain(wrapperApp, subApp)
 
 	// Give the clones their automatic HEAD routes. A mounted app normally gets
@@ -448,7 +450,7 @@ func (d *domainRouter) mount(prefix string, subApp *App) Router {
 	//
 	// The routes marked while cloning are passed over, and the marks travel on
 	// to the app this one is mounted on, so it withholds them there as well.
-	wrapperApp.ensureAutoHeadRoutes()
+	wrapperApp.fireOnRouteHooks(wrapperApp.ensureAutoHeadRoutes())
 
 	// Register the sub-app, and every app it has mounted, as domain mounts of
 	// the parent. They are kept out of appList so that their ErrorHandler and
@@ -481,24 +483,28 @@ func (d *domainRouter) mount(prefix string, subApp *App) Router {
 		mount.app.mutex.Unlock()
 	}
 
+	// The mount paths are parsed under the lock, so their regex() patterns are compiled once it is released.
+	var regexes []*deferredConstraint
+	deferring := &deferringRegexHandler{handler: d.app.config.RegexHandler, pending: &regexes}
 	d.app.mutex.Lock()
 	// Support for configs of mounted-apps and sub-mounted-apps
 	for i := range pending {
 		mount := &pending[i]
-		recorded := d.app.newDomainMount(mount.app, mount.path, append(slices.Clone(mount.matchers), d.matcher), mount.ancestors, mount.declared)
+		recorded := d.app.newDomainMount(mount.app, mount.path, append(slices.Clone(mount.matchers), d.matcher), mount.ancestors, mount.declared, deferring)
 
 		d.app.mountFields.domainAppList = addDomainMount(d.app.mountFields.domainAppList, &recorded)
 	}
 	d.app.mutex.Unlock()
+	d.app.resolveDeferredConstraints(regexes)
 
 	// Create a mount group referencing the wrapper app (not the original).
 	// During route expansion (processSubAppsRoutes), Fiber reads routes from
 	// route.group.app.stack — so using the wrapper ensures expanded routes
 	// carry domain-filtered handlers.
-	mountGroup := &Group{Prefix: mountPath, app: wrapperApp}
+	mountGroup := newGroup(wrapperApp, mountPath, nil)
 
 	// Register the mount point - the routes will be expanded during startup
-	d.app.register([]string{methodUse}, mountPath, mountGroup)
+	d.remember(d.app.register([]string{methodUse}, mountPath, mountGroup))
 
 	// Execute onMount hooks
 	if err := subApp.hooks.executeOnMountHooks(d.app); err != nil {
@@ -530,8 +536,12 @@ func (d *domainRouter) mount(prefix string, subApp *App) Router {
 func (d *domainRouter) cloneRoutesForDomain(dst, src *App) {
 	// The app the routes are mounted on has the last word, as in processSubAppsRoutes:
 	// its opt-out covers everything flattened into it, so it seeds the whole walk.
-	for m, routes := range d.domainRoutes(dst, src, domainClone{skipAutoHead: d.app.config.DisableHeadAutoRegister}) {
+	for m, routes := range d.domainRoutes(dst, src, &domainClone{skipAutoHead: d.app.config.DisableHeadAutoRegister}) {
 		dst.stack[m] = routes
+		// An app that was started before it was mounted brings its automatic HEAD routes.
+		if slices.ContainsFunc(routes, func(route *Route) bool { return route.autoHead }) {
+			dst.holdsAutoHead = true
+		}
 	}
 }
 
@@ -545,6 +555,10 @@ type domainClone struct {
 	// a few entries deep and each branch needs its own: an app mounted twice on
 	// sibling branches is cloned for both.
 	chain []*App
+	// constraints are those of prefix's parameters, as the apps that wrote its parts parsed them
+	constraints [][]*Constraint
+	// customs are the custom constraints of the apps above, for names a route left unresolved
+	customs []CustomConstraint
 	// skipAutoHead marks that an app above this one registers no automatic HEAD
 	// routes, and stands in front of these
 	skipAutoHead bool
@@ -554,7 +568,7 @@ type domainClone struct {
 // with the walk's prefix applied, as one slice per method index of dst. Routes
 // of an app src has mounted take the placeholder's position, so the order the
 // sub-app registered its routes in is preserved.
-func (d *domainRouter) domainRoutes(dst, src *App, walk domainClone) [][]*Route {
+func (d *domainRouter) domainRoutes(dst, src *App, walk *domainClone) [][]*Route {
 	routes := make([][]*Route, len(dst.stack))
 	if slices.Contains(walk.chain, src) {
 		return routes
@@ -592,8 +606,10 @@ func (d *domainRouter) domainRoutes(dst, src *App, walk domainClone) [][]*Route 
 	src.mutex.Lock()
 	// As startupProcess does before a plain mount: src's HEAD routes are placed in its
 	// own route order, never by id against the routes of the apps it is flattened with.
+	// Their OnRoute hooks fire once the lock is released, so they may call locking app methods.
+	var twins []*Route
 	if !skipAutoHead {
-		src.ensureAutoHeadRoutesLocked()
+		twins = src.ensureAutoHeadRoutesLocked()
 	}
 	stack := make([][]sourceRoute, len(routes))
 	for m := range stack {
@@ -621,8 +637,10 @@ func (d *domainRouter) domainRoutes(dst, src *App, walk domainClone) [][]*Route 
 			}
 		}
 	}
-	dst.customConstraints = mergeCustomConstraints(dst.customConstraints, src.customConstraints)
+	// Only the apps above src, never its siblings, resolve what its routes left unresolved.
+	enclosing := mergeCustomConstraints(slices.Clone(src.customConstraints), walk.customs)
 	src.mutex.Unlock()
+	src.fireOnRouteHooks(twins)
 
 	// Mounted apps are flattened once and reused across the method indexes:
 	// register files a copy of the placeholder in every method's stack, and
@@ -640,9 +658,11 @@ func (d *domainRouter) domainRoutes(dst, src *App, walk domainClone) [][]*Route 
 					if mounted == nil {
 						mounted = make(map[*Group][][]*Route)
 					}
-					mounted[group] = d.domainRoutes(dst, group.app, domainClone{
+					mounted[group] = d.domainRoutes(dst, group.app, &domainClone{
 						prefix:       getGroupPath(walk.prefix, source.route.Path),
 						chain:        append(walk.chain, src),
+						constraints:  slices.Concat(walk.constraints, source.route.routeParser.paramConstraints()),
+						customs:      enclosing,
 						skipAutoHead: skipAutoHead,
 					})
 				}
@@ -660,15 +680,16 @@ func (d *domainRouter) domainRoutes(dst, src *App, walk domainClone) [][]*Route 
 			// An empty prefix cannot change the path, and re-parsing the route
 			// to reach the same result is the most expensive thing here.
 			// The route brings the constraints of the apps that composed its
-			// path, and those win over the ones collected from the rest of the
-			// tree: two apps mounted side by side can name one constraint
-			// differently, and neither binds the other.
-			constraints := mergeCustomConstraints(slices.Clone(source.constraints), dst.customConstraints)
+			// path, and those win over the ones of the apps above: two apps
+			// mounted side by side can name one constraint differently, and
+			// neither binds the other.
+			constraints := mergeCustomConstraints(slices.Clone(source.constraints), enclosing)
 			dst.markRouteConstraints(clonedRoute, constraints)
 
 			if walk.prefix != "" {
-				dst.addPrefixToRoute(walk.prefix, clonedRoute, src.config.RegexHandler, constraints...)
+				dst.addPrefixToRoute(walk.prefix, clonedRoute, src.config.RegexHandler, walk.constraints, constraints...)
 			}
+			clonedRoute.docHandlers = clonedRoute.InnerHandlers()
 			clonedRoute.Handlers = d.wrapHandlers(clonedRoute.Handlers)
 			clonedRoute.hosts = append(slices.Clone(clonedRoute.hosts), d.matcher)
 
@@ -752,8 +773,7 @@ func (d *domainRouter) Query(path string, handler any, handlers ...any) Router {
 // The handler only executes when the request hostname matches the domain pattern.
 func (d *domainRouter) Add(methods []string, path string, handler any, handlers ...any) Router {
 	converted := collectHandlers("domain", append([]any{handler}, handlers...)...)
-	wrapped := d.wrapHandlers(converted)
-	d.app.registerForHosts(d.hosts(), methods, d.registerPath(path), d.registerGroup(), wrapped...)
+	d.remember(d.registerWrapped(methods, d.registerPath(path), d.registerGroup(), converted))
 
 	// Mark the underlying group so Name() can distinguish between
 	// group-name-prefix calls (before routes) and route-name calls (after routes).
@@ -775,31 +795,24 @@ func (d *domainRouter) All(path string, handler any, handlers ...any) Router {
 func (d *domainRouter) Group(prefix string, handlers ...any) Router {
 	fullPrefix := d.registerPath(prefix)
 
+	var regID uint64
 	if len(handlers) > 0 {
 		converted := collectHandlers("domain", handlers...)
-		wrapped := d.wrapHandlers(converted)
-		d.app.registerForHosts(d.hosts(), []string{methodUse}, fullPrefix, d.registerGroup(), wrapped...)
+		regID = d.registerWrapped([]string{methodUse}, fullPrefix, d.registerGroup(), converted)
 	}
 
 	// Create a new group on the app
-	newGrp := &Group{Prefix: fullPrefix, app: d.app, parentGroup: d.group}
+	newGrp := newGroup(d.app, fullPrefix, d.group)
 	if err := d.app.hooks.executeOnGroupHooks(*newGrp); err != nil {
 		panic(err)
 	}
 
-	return &domainRouter{
-		app:     d.app,
-		group:   newGrp,
-		matcher: d.matcher,
-	}
+	return newDomainRouter(d.app, newGrp, d.matcher, regID)
 }
 
 // RouteChain creates a Registering instance for the domain router.
 func (d *domainRouter) RouteChain(path string) Register {
-	return &domainRegistering{
-		domain: d,
-		path:   d.registerPath(path),
-	}
+	return newRegistering(d.app, d.registerGroup(), d, d.registerPath(path))
 }
 
 // Route defines routes with a common prefix inside the supplied function,
@@ -823,93 +836,18 @@ func (d *domainRouter) Route(prefix string, fn func(router Router), name ...stri
 // When the domain router was created from a Group, this delegates to the
 // group's Name method so that group name prefixes are applied correctly.
 func (d *domainRouter) Name(name string) Router {
-	if d.group != nil {
+	// Before the first route this sets the name prefix; afterwards it names the latest registration.
+	if d.group != nil && !d.group.hasAnyRoute {
 		d.group.Name(name)
-	} else {
-		d.app.Name(name)
+		return d
 	}
+	// Only this router's own registration: like Annotate, Name does nothing before it registers a route.
+	d.app.applyNameToRegistration(d.cursor.Load(), name)
 	return d
 }
 
 // Domain creates a new domain router that inherits this domain router's
 // group (if any) but uses a different hostname pattern.
 func (d *domainRouter) Domain(host string) Router {
-	return &domainRouter{
-		app:     d.app,
-		group:   d.group,
-		matcher: parseDomainPattern(host),
-	}
-}
-
-// domainRegistering provides route registration helpers for a specific path
-// on a domain router, implementing the [Register] interface.
-type domainRegistering struct {
-	domain *domainRouter
-	path   string
-}
-
-// Verify domainRegistering implements Register at compile time.
-var _ Register = (*domainRegistering)(nil)
-
-func (r *domainRegistering) All(handler any, handlers ...any) Register {
-	converted := collectHandlers("domain", append([]any{handler}, handlers...)...)
-	wrapped := r.domain.wrapHandlers(converted)
-	r.domain.app.registerForHosts(r.domain.hosts(), []string{methodUse}, r.path, r.domain.registerGroup(), wrapped...)
-
-	return r
-}
-
-func (r *domainRegistering) Get(handler any, handlers ...any) Register {
-	return r.Add([]string{MethodGet}, handler, handlers...)
-}
-
-func (r *domainRegistering) Head(handler any, handlers ...any) Register {
-	return r.Add([]string{MethodHead}, handler, handlers...)
-}
-
-func (r *domainRegistering) Post(handler any, handlers ...any) Register {
-	return r.Add([]string{MethodPost}, handler, handlers...)
-}
-
-func (r *domainRegistering) Put(handler any, handlers ...any) Register {
-	return r.Add([]string{MethodPut}, handler, handlers...)
-}
-
-func (r *domainRegistering) Delete(handler any, handlers ...any) Register {
-	return r.Add([]string{MethodDelete}, handler, handlers...)
-}
-
-func (r *domainRegistering) Connect(handler any, handlers ...any) Register {
-	return r.Add([]string{MethodConnect}, handler, handlers...)
-}
-
-func (r *domainRegistering) Options(handler any, handlers ...any) Register {
-	return r.Add([]string{MethodOptions}, handler, handlers...)
-}
-
-func (r *domainRegistering) Trace(handler any, handlers ...any) Register {
-	return r.Add([]string{MethodTrace}, handler, handlers...)
-}
-
-func (r *domainRegistering) Patch(handler any, handlers ...any) Register {
-	return r.Add([]string{MethodPatch}, handler, handlers...)
-}
-
-func (r *domainRegistering) Query(handler any, handlers ...any) Register {
-	return r.Add([]string{MethodQuery}, handler, handlers...)
-}
-
-func (r *domainRegistering) Add(methods []string, handler any, handlers ...any) Register {
-	converted := collectHandlers("domain", append([]any{handler}, handlers...)...)
-	wrapped := r.domain.wrapHandlers(converted)
-	r.domain.app.registerForHosts(r.domain.hosts(), methods, r.path, r.domain.registerGroup(), wrapped...)
-
-	return r
-}
-
-func (r *domainRegistering) RouteChain(path string) Register {
-	return &domainRegistering{
-		domain: r.domain,
-		path:   getGroupPath(r.path, path),
-	}
+	return newDomainRouter(d.app, d.group, parseDomainPattern(host), 0)
 }

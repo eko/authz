@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"sync"
 
+	"github.com/gofiber/utils/v2"
 	"github.com/valyala/fasthttp"
-	"github.com/valyala/fasthttp/fasthttpadaptor"
 
 	"github.com/gofiber/fiber/v3/internal/bodystream"
+	"github.com/gofiber/fiber/v3/internal/requesthold"
 	"github.com/gofiber/fiber/v3/internal/wiretarget"
 )
 
@@ -237,19 +239,64 @@ func adaptFastHTTPHandler(handler any) (Handler, bool) {
 			return nil, false
 		}
 		return func(c Ctx) error {
-			h(c.RequestCtx())
-			return nil
+			// Like a net/http handler, it reads the path the router matched, not the request line as it arrived.
+			if !serveNative(c, h) {
+				return ErrNotFound
+			}
+			return abandonTimedOut(c)
 		}, true
 	case func(*fasthttp.RequestCtx) error: // (17) fasthttp handler with error return
 		if h == nil {
 			return nil, false
 		}
 		return func(c Ctx) error {
-			return h(c.RequestCtx())
+			var err error
+			if !serveNative(c, func(ctx *fasthttp.RequestCtx) { err = h(ctx) }) {
+				return ErrNotFound
+			}
+			if timeoutErr := abandonTimedOut(c); timeoutErr != nil {
+				return timeoutErr
+			}
+			return err
 		}, true
 	default:
 		return nil, false
 	}
+}
+
+// abandonTimedOut abandons c when the fasthttp handler answered with a timeout response of its own
+// (fasthttp.TimeoutHandler) and so still runs on the request, as timeout.New does, and returns its status.
+func abandonTimedOut(c Ctx) error {
+	// In this order, as in wiretarget.restoreNative: a timeout.New in front answers for the request itself.
+	if c.IsAbandoned() {
+		return nil
+	}
+	if mu, ok := c.Locals(wiretarget.TimeoutAnswerKey).(*sync.Mutex); ok {
+		if !mu.TryLock() {
+			return nil
+		}
+		defer mu.Unlock()
+	}
+	resp := c.RequestCtx().LastTimeoutErrorResponse()
+	if resp == nil {
+		return nil
+	}
+	// Nothing tells when the handler is done, so c is left to the garbage collector, as fasthttp leaves the RequestCtx.
+	c.Abandon()
+	return NewError(resp.StatusCode())
+}
+
+// serveNative runs a fasthttp route handler on the routed path, but leaves a request target that is not a path alone:
+// the asterisk form of OPTIONS and the authority form of CONNECT. fasthttp and the router read the same path for
+// them, so there is nothing to guard, and the handler needs the target as sent ("*", "example.com:443").
+func serveNative(c Ctx, h fasthttp.RequestHandler) bool {
+	// A view of the line, as c.OriginalURL() copies it under Immutable and it is only read here.
+	req := c.Request()
+	if wiretarget.NoPath(utils.UnsafeString(req.Header.RequestURI()), req.Header.IsConnect()) {
+		h(c.RequestCtx())
+		return true
+	}
+	return wiretarget.ServeNative(c, h)
 }
 
 // wrapHTTPHandler adapts a net/http handler to a Fiber handler.
@@ -258,7 +305,7 @@ func wrapHTTPHandler(handler http.Handler) Handler {
 		return nil
 	}
 
-	adapted := fasthttpadaptor.NewFastHTTPHandler(handler)
+	adapted := requesthold.NewFastHTTPHandler(handler)
 
 	// Same routed-path handling as adaptor.HTTPHandler: net/http decodes and cleans the raw line its own way.
 	return func(c Ctx) error {
@@ -273,11 +320,36 @@ func wrapHTTPHandler(handler http.Handler) Handler {
 			}
 			return ErrBadRequest
 		}
-		if !wiretarget.Serve(c, adapted) {
-			return ErrNotFound
+		offer := offerRoute(c)
+		outcome := wiretarget.Serve(c, adapted)
+		requesthold.Withdraw(c.RequestCtx())
+		if err := offer.Failure(); err != nil { // the handler panicked
+			return err
 		}
-		return nil
+		switch outcome {
+		case wiretarget.BadRequest: // as net/http's server answers a "%" that begins no escape
+			return ErrBadRequest
+		case wiretarget.NotFound:
+			return ErrNotFound
+		default:
+			return nil
+		}
 	}
+}
+
+// offerRoute leaves c.Context() and the route c runs, its path as the pattern and its params as the path values, for
+// the net/http handler about to run on the request (see requesthold.Offer), and returns the offer. A context that runs
+// no route is offered none: Route would build one out of the request path.
+func offerRoute(c Ctx) *requesthold.Context {
+	var (
+		pattern string
+		names   []string
+	)
+	if c.Matched() || c.IsMiddleware() {
+		route := c.Route()
+		pattern, names = route.Path, route.Params
+	}
+	return requesthold.Offer(c, pattern, names, c.App().config.UnescapePath)
 }
 
 // collectHandlers converts a slice of handler arguments to Fiber handlers.

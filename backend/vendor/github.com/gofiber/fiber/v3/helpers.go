@@ -35,6 +35,7 @@ import (
 	"github.com/gofiber/fiber/v3/internal/fieldname"
 	"github.com/gofiber/fiber/v3/internal/headerlist"
 	"github.com/gofiber/fiber/v3/internal/mediatype"
+	"github.com/gofiber/fiber/v3/internal/memconn"
 	"github.com/gofiber/fiber/v3/log"
 
 	"github.com/valyala/fasthttp"
@@ -236,8 +237,7 @@ func appendLowerASCII(dst, src []byte) []byte {
 // for nearly every request, and a separate bytes.Count call cost more than the
 // few instructions it takes per word here.
 //
-// lowerBuf must not alias src. src may alias dstBuf at a higher offset, as it
-// does when Path is overridden with a substring of its current value.
+// lowerBuf must not alias src.
 func appendCopyLowerASCII(dstBuf, lowerBuf []byte, src string) (dst, lower []byte, slashes int) { //nolint:nonamedreturns // gocritic unnamedResult requires naming the two same-typed slices
 	n := len(src)
 	// Amortized growth like append: every byte of both slices is overwritten
@@ -613,68 +613,62 @@ func peekJoinedResponseHeader(h *fasthttp.ResponseHeader, key string) ([]byte, b
 	return j.combined, j.multi
 }
 
-// forEachMediaRange parses an Accept or Content-Type header, calling functor
-// on each media range.
+// forEachMediaRange walks an Accept-family list, passing slices that alias header.
+// Only leading SP is trimmed; empty elements and trailing whitespace are preserved.
+// A bare trailing comma adds no element, but spaces after it yield an empty one.
+// Inside quotes, commas do not split and backslashes escape the next byte.
+// Outside quotes, backslashes are ordinary bytes; an unterminated quote consumes the rest.
 // See: https://www.rfc-editor.org/rfc/rfc9110#name-content-negotiation-fields
 func forEachMediaRange(header []byte, functor func([]byte)) {
-	hasDQuote := bytes.IndexByte(header, '"') != -1
-
-	for len(header) > 0 {
-		n := 0
-		header = utils.TrimLeft(header, ' ')
-		quotes := 0
-
-		if hasDQuote {
-			// Complex case. We need to keep track of quotes and quoted-pairs (i.e.,  characters escaped with \ )
-			// Only ',', '"' and '\\' can change state, so jump between them
-			// instead of visiting every byte.
-		loop:
-			for n < len(header) {
-				i := utils.IndexAny3(header[n:], ',', '"', '\\')
-				if i == -1 {
-					n = len(header)
-					break
-				}
-				n += i
-				switch header[n] {
-				case ',':
-					if quotes%2 == 0 {
-						break loop
-					}
-				case '"':
-					quotes++
-				default: // '\\'
-					if quotes%2 == 1 && n+1 < len(header) {
-						// A quoted-pair escapes exactly the next byte
-						// (RFC 9110 §5.6.4); consume it so an escaped
-						// quote is not mistaken for a closing quote.
-						n++
-					}
-				}
-				n++
+	if len(header) == 0 {
+		return
+	}
+	// Select the scanner once; most headers need only a comma search.
+	if bytes.IndexByte(header, '"') == -1 {
+		for len(header) > 0 {
+			header = utils.TrimLeft(header, ' ')
+			n := bytes.IndexByte(header, ',')
+			if n == -1 {
+				functor(header)
+				return
 			}
-		} else {
-			// Simple case. Just look for the next comma.
-			if n = bytes.IndexByte(header, ','); n == -1 {
-				n = len(header)
-			}
+			functor(header[:n])
+			header = header[n+1:]
 		}
+		return
+	}
 
-		functor(header[:n])
-
-		if n >= len(header) {
+	for {
+		header = utils.TrimLeft(header, ' ')
+		mediaRange, next := headerlist.NextQuoted(header, 0)
+		functor(mediaRange)
+		if next >= len(header) {
 			return
 		}
-		header = header[n+1:]
+		header = header[next:]
 	}
 }
 
 // Pool for headerParams instances. The headerParams object *must*
-// be cleared before being returned to the pool.
+// be cleared before being returned to the pool: use releaseHeaderParams.
 var headerParamPool = sync.Pool{
 	New: func() any {
 		return make(headerParams)
 	},
+}
+
+// maxPoolableHeaderParams is the largest headerParams map that goes back to headerParamPool: far above any real
+// media range, so only maps a client grew stay out of the pool.
+const maxPoolableHeaderParams = 64
+
+// releaseHeaderParams clears params and pools it, unless the client grew it: clearing keeps the capacity.
+func releaseHeaderParams(params headerParams) {
+	if params == nil || len(params) > maxPoolableHeaderParams {
+		return
+	}
+
+	clear(params)
+	headerParamPool.Put(params)
 }
 
 // getOffer return valid offer for header negotiation.
@@ -715,9 +709,6 @@ func getOffer(header []byte, isAccepted func(spec, offer string, specParams head
 				}
 			} else {
 				params, _ = headerParamPool.Get().(headerParams) //nolint:errcheck // only contains headerParams
-				for k := range params {
-					delete(params, k)
-				}
 				fasthttp.VisitHeaderParams(accept[i:], func(key, value []byte) bool {
 					// The weight parameter name "q" is case-insensitive
 					// (RFC 9110 §12.4.2).
@@ -818,9 +809,7 @@ func getOffer(header []byte, isAccepted func(spec, offer string, specParams head
 	}
 
 	for i := range acceptedTypes {
-		if acceptedTypes[i].params != nil {
-			headerParamPool.Put(acceptedTypes[i].params)
-		}
+		releaseHeaderParams(acceptedTypes[i].params)
 	}
 
 	return result
@@ -1007,6 +996,11 @@ func sameFunc(a, b func(*fasthttp.RequestHeader) fasthttp.RequestConfig) bool {
 	return a != nil && *(*unsafe.Pointer)(unsafe.Pointer(&a)) == *(*unsafe.Pointer)(unsafe.Pointer(&b)) //nolint:gosec // funcs are only comparable to nil
 }
 
+// sameConnStateFunc is sameFunc for a ConnState callback.
+func sameConnStateFunc(a, b func(net.Conn, fasthttp.ConnState)) bool {
+	return a != nil && *(*unsafe.Pointer)(unsafe.Pointer(&a)) == *(*unsafe.Pointer)(unsafe.Pointer(&b)) //nolint:gosec // funcs are only comparable to nil
+}
+
 // bothFramingFields reports whether a request carries Content-Length and
 // Transfer-Encoding (RFC 9112 §6.1). fasthttp keeps no trace of the second one in
 // the length it reports: chunked wins and the Content-Length value is dropped, and
@@ -1044,10 +1038,22 @@ func hasHeaderField(raw []byte, name string) bool {
 var errTestConnClosed = errors.New("testConn is closed")
 
 type testConn struct {
+	addr     *net.TCPAddr // made on first use, see address
 	r        bytes.Buffer
 	w        bytes.Buffer
 	isClosed bool
 	sync.Mutex
+}
+
+// address returns the address both ends of the connection report. It is the
+// connection's own, so a handler that changes it changes no other connection's.
+func (c *testConn) address() net.Addr {
+	c.Lock()
+	defer c.Unlock()
+	if c.addr == nil {
+		c.addr = memconn.NewAddr()
+	}
+	return c.addr
 }
 
 // Read implements net.Conn by reading from the buffered input.
@@ -1079,10 +1085,10 @@ func (c *testConn) Close() error {
 }
 
 // LocalAddr implements net.Conn and returns a placeholder address.
-func (*testConn) LocalAddr() net.Addr { return &net.TCPAddr{Port: 0, Zone: "", IP: net.IPv4zero} }
+func (c *testConn) LocalAddr() net.Addr { return c.address() }
 
 // RemoteAddr implements net.Conn and returns a placeholder address.
-func (*testConn) RemoteAddr() net.Addr { return &net.TCPAddr{Port: 0, Zone: "", IP: net.IPv4zero} }
+func (c *testConn) RemoteAddr() net.Addr { return c.address() }
 
 // SetDeadline implements net.Conn but is a no-op for the in-memory connection.
 func (*testConn) SetDeadline(_ time.Time) error { return nil }
@@ -1092,23 +1098,6 @@ func (*testConn) SetReadDeadline(_ time.Time) error { return nil }
 
 // SetWriteDeadline implements net.Conn but is a no-op for the in-memory connection.
 func (*testConn) SetWriteDeadline(_ time.Time) error { return nil }
-
-// testTLSConn is the testConn Test serves a request with a TLS state on;
-// fasthttp detects TLS by its Handshake and ConnectionState methods.
-type testTLSConn struct {
-	*testConn
-	state tls.ConnectionState
-}
-
-// errTestTLSHandshake keeps fasthttp from passing the connection to a NextProto handler.
-var errTestTLSHandshake = errors.New("testTLSConn has no TLS handshake")
-
-// ConnectionState returns the TLS state of the request being served.
-func (c *testTLSConn) ConnectionState() tls.ConnectionState { return c.state }
-
-// Handshake fails, so fasthttp serves the dumped request even when the state names a
-// negotiated protocol such as h2.
-func (*testTLSConn) Handshake() error { return errTestTLSHandshake }
 
 func toStringImmutable(b []byte) string {
 	return string(b)
@@ -1193,6 +1182,14 @@ func validStatus(status int) int {
 func invalidStatus(status int) int {
 	log.Errorf("fiber: status code %d is not a three-digit HTTP status, sending %d instead", status, StatusInternalServerError)
 	return StatusInternalServerError
+}
+
+// invalidFieldName logs the key of a response header that Set, Add and Append leave unset because it is not a
+// field name. It stays out of line so that the setters stay small.
+//
+//go:noinline
+func invalidFieldName(key string) {
+	log.Errorf("fiber: %q is not a header field name (RFC 9110 Section 5.1), the response header is not set", key)
 }
 
 // IsMethodSafe reports whether the HTTP method is considered safe.
@@ -1420,5 +1417,29 @@ func bindMediaType(h *fasthttp.RequestHeader) string {
 	// ToLower returns its input unchanged when there is nothing to fold, so the
 	// common path costs no allocation.
 	lowered := utilsstrings.ToLower(utils.UnsafeString(ct))
-	return binder.FilterFlags(utils.ParseVendorSpecificContentType(lowered))
+	return binder.FilterFlags(utils.ParseVendorSpecificContentType(lastSuffix(lowered)))
+}
+
+// lastSuffix returns mediaType without the structured syntax suffixes that stand
+// before the last one of its subtype. The characters after the last "+" always
+// name the syntax (RFC 6838 Section 4.2), and utils.ParseVendorSpecificContentType
+// reads the suffix from the first: "application/did+ld+json" is JSON, not
+// "application/ld+json". A "+" among the parameters is none of the subtype's.
+func lastSuffix(mediaType string) string {
+	first := strings.IndexByte(mediaType, '+')
+	if first < 0 {
+		return mediaType
+	}
+	end := len(mediaType)
+	if parameters := strings.IndexByte(mediaType, ';'); parameters >= 0 {
+		end = parameters
+	}
+	if first >= end {
+		return mediaType
+	}
+	last := strings.LastIndexByte(mediaType[:end], '+')
+	if last == first {
+		return mediaType
+	}
+	return mediaType[:first] + mediaType[last:]
 }

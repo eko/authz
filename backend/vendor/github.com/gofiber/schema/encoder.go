@@ -7,59 +7,64 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	utils "github.com/gofiber/utils/v2"
 )
 
 type encoderFunc func(reflect.Value) string
 
-// errNotStruct is returned by Encode for invalid sources; hoisted so the
-// check does not allocate on every call.
+// errNotStruct is returned by Encode for invalid sources. It is a package
+// variable so that the check does not allocate on every call.
 var errNotStruct = errors.New("schema: interface must be a struct")
 
-// errNilDst is returned by Encode when the destination map is nil, which
-// would otherwise panic on the first map assignment.
+// errNilDst is returned by Encode when the destination map is nil. Without the
+// check, the first map assignment would panic.
 var errNilDst = errors.New("schema: dst map must not be nil")
 
-// maxScratchValueLen bounds values stored in encode's shared scratch array,
-// capping how much data a surviving dst entry can keep reachable after the
-// caller deletes neighboring keys. Only strings allocated by this package's
-// own formatters are eligible at all (see encField.scratchSafe), so the cap
-// bounds real bytes, not just headers.
+// maxScratchValueLen bounds the values stored in encode's shared scratch array.
+// It caps how much data a surviving dst entry can keep reachable after the
+// caller deletes neighboring keys. Only strings allocated by this package's own
+// formatters are eligible (see encField.scratchSafe), so the cap covers the
+// string data as well as the headers.
 const maxScratchValueLen = 64
 
 // Encoder encodes values from a struct into url.Values.
 type Encoder struct {
 	cache  *cache
 	regenc map[reflect.Type]encoderFunc
-	// encCache memoizes the per-struct-type encoding plan
-	// (map[reflect.Type][]encField) so tags are parsed and encoder
-	// functions resolved once per type instead of on every Encode call.
+	// encCache caches the encoding plan of each struct type
+	// (map[reflect.Type]*encPlan), so that tags are parsed and encoder
+	// functions resolved once per type and not on every Encode call.
 	encCache sync.Map
-	// encGen is bumped before encCache is cleared on configuration changes;
-	// structInfo snapshots it before building a plan and refuses to store
-	// the plan if it changed, so a build racing a reconfiguration cannot
-	// re-insert a stale plan after the clear.
+	// encGen is incremented before a configuration change clears encCache.
+	// structInfo reads it before building a plan and does not store the plan if
+	// it changed meanwhile, so a build racing a reconfiguration cannot put a
+	// stale plan back after the clear.
 	encGen atomic.Uint64
-	// encSlots is a direct-mapped cache in front of encCache, indexed like cache.slots.
+	// encSlots is a cache in front of encCache in which a type takes one of two
+	// slots, indexed like cache.slots.
 	encSlots [typeCacheSlots]atomic.Pointer[encPlan]
 }
 
-// encPlan tags a per-type encoding plan with the configuration generation it
-// was built under: hit-validation ignores plans from older generations, so
-// any Encode starting after a reconfiguration returns observes the new
-// configuration even if a racing build stored a stale plan after the clear.
+// encPlan tags the encoding plan of a type with the configuration generation it
+// was built under. Lookups ignore plans from older generations. Any Encode that
+// starts after a reconfiguration returns therefore sees the new configuration,
+// even if a racing build stored a stale plan after the clear.
 type encPlan struct {
-	typ    reflect.Type
+	typ reflect.Type
+	// addr is typeAddr(typ), which a lookup compares in one word, as for
+	// cacheEntry.
+	addr   uintptr
 	fields []encField
 	gen    uint64
 	// scratch is how many values encode can put in its shared scratch array.
 	scratch int
 	// freshKeys reports that encoding a value of this type into an empty map
-	// writes every key exactly once: no two fields share a name, and no field
-	// is recursed into — a nested struct's keys land in the same map, without
-	// a prefix, so they could collide with these. encode can then assign each
-	// key outright instead of reading it back to append.
+	// writes every key exactly once. For that, no two fields may share a name
+	// and no field may be recursed into, because a nested struct's keys land in
+	// the same map without a prefix and could collide with these. encode can
+	// then assign each key outright, without reading it back to append.
 	freshKeys bool
 }
 
@@ -70,27 +75,29 @@ type encField struct {
 	elemEnc   encoderFunc // slice element encoder, when the field is a slice
 	idx       int
 	omitEmpty bool
-	// recurseStructPtr marks pointer-to-struct fields without a custom
-	// encoder: non-nil values are encoded by recursing into the element.
+	// recurseStructPtr marks pointer-to-struct fields whose pointer type has no
+	// custom encoder. Non-nil values are encoded by recursing into the element,
+	// unless enc, the encoder of the struct type, can take the value.
 	recurseStructPtr bool
 	// scratchSafe marks fields whose encoder output is allocated by this
-	// package (numeric/bool/float formatters), so it can never alias a large
-	// caller-owned buffer and may be batched in encode's shared scratch.
+	// package's numeric, bool and float formatters. Such output can never alias
+	// a large buffer of the caller's, so it may be batched in encode's shared
+	// scratch.
 	scratchSafe bool
 	// hasIsZero marks a struct-typed field whose type decides omitempty for
-	// itself through an IsZero method. Settling that here keeps the check off
-	// reflect.Value.Interface, which copies the struct to the heap every time
-	// it is asked — whether or not the method is there.
+	// itself through an IsZero method. Settling that here avoids asking through
+	// reflect.Value.Interface, which copies the struct to the heap every time,
+	// whether or not it has the method.
 	hasIsZero bool
 	isStruct  bool
-	// nilAsNull marks pointer fields whose element has no immediate
-	// encoder (structs recursed via recurseStructPtr, or unsupported
-	// types): nil values encode as "null", matching the closure behavior
-	// pointer fields with encodable elements get.
+	// nilAsNull marks pointer fields whose element has no immediate encoder:
+	// structs recursed into via recurseStructPtr, and unsupported types. Their
+	// nil values encode as "null", as they do for pointer fields whose element
+	// can be encoded.
 	nilAsNull bool
 	// elemPtrNil marks slice fields whose element is a pointer type with no
-	// encoder (e.g. []*Struct): nil elements encode as "null" (as they did
-	// historically), while a non-nil such element is an error.
+	// encoder (e.g. []*Struct). Nil elements encode as "null", as they did
+	// historically, and a non-nil one is an error.
 	elemPtrNil bool
 }
 
@@ -102,6 +109,9 @@ func NewEncoder() *Encoder {
 // Encode encodes a struct into map[string][]string.
 //
 // Intended for use with url.Values.
+//
+// If the struct leads back to itself through pointers, Encode returns an error
+// and leaves dst partly filled.
 func (e *Encoder) Encode(src any, dst map[string][]string) (err error) {
 	if dst == nil {
 		return errNilDst
@@ -121,7 +131,8 @@ func (e *Encoder) Encode(src any, dst map[string][]string) (err error) {
 
 	v := reflect.ValueOf(src)
 
-	return e.encode(v, dst)
+	var st encodeState
+	return e.encode(v, dst, &st)
 }
 
 // RegisterEncoder registers a converter for encoding a custom type.
@@ -149,22 +160,28 @@ func (e *Encoder) resetPlans() {
 	}
 }
 
-// structInfo returns the cached encoding plan for struct type t, building it
-// on first use. The build reads the tag and registered encoders under the
-// configuration lock; the generation re-checks around the cache store keep a
-// build racing a reconfiguration from inserting a stale plan.
+// structInfo returns the cached encoding plan for struct type t, building it on
+// first use. The build reads the tag and registered encoders under the
+// configuration lock. The generation is checked again around the cache store,
+// so a build racing a reconfiguration cannot insert a stale plan.
 func (e *Encoder) structInfo(t reflect.Type) *encPlan {
 	gen := e.encGen.Load()
-	slot := &e.encSlots[typeSlot(t)]
+	addr := typeAddr(t)
+	slot := &e.encSlots[addrSlot(addr)]
 	cur := slot.Load()
-	if cur != nil && cur.typ == t && cur.gen == gen {
+	if cur != nil && cur.addr == addr && cur.gen == gen {
 		return cur
+	}
+	slot2 := &e.encSlots[addrSlot2(addr)]
+	cur2 := slot2.Load()
+	if cur2 != nil && cur2.addr == addr && cur2.gen == gen {
+		return cur2
 	}
 	if cached, ok := e.encCache.Load(t); ok {
 		// Ignore plans built under an older configuration; fall through and
 		// rebuild (the fresh plan overwrites the stale entry).
 		if p := cached.(*encPlan); p.gen == gen {
-			claimPlanSlot(slot, cur, p)
+			claimPlanSlot(slot, cur, slot2, cur2, p)
 			return p
 		}
 	}
@@ -207,6 +224,7 @@ func (e *Encoder) structInfo(t reflect.Type) *encPlan {
 	e.cache.l.RUnlock()
 	p := &encPlan{
 		typ:       t,
+		addr:      addr,
 		fields:    fields,
 		gen:       gen,
 		scratch:   scratchValues(fields),
@@ -218,15 +236,20 @@ func (e *Encoder) structInfo(t reflect.Type) *encPlan {
 	// ever being served.
 	if e.encGen.Load() == gen {
 		e.encCache.Store(t, p)
-		claimPlanSlot(slot, cur, p)
+		claimPlanSlot(slot, cur, slot2, cur2, p)
 	}
 	return p
 }
 
-// claimPlanSlot keeps another type's live plan in slot, so types sharing it don't evict each other.
-func claimPlanSlot(slot *atomic.Pointer[encPlan], cur, p *encPlan) {
+// claimPlanSlot stores p in slot, unless cur, the plan it held, is a live one
+// of another type. In that case it tries slot2 and cur2 in the same way. As
+// with claimSlot, types sharing a slot don't evict each other, and a type
+// racing itself takes one slot.
+func claimPlanSlot(slot *atomic.Pointer[encPlan], cur *encPlan, slot2 *atomic.Pointer[encPlan], cur2, p *encPlan) {
 	if cur == nil || cur.gen < p.gen {
 		slot.CompareAndSwap(cur, p)
+	} else if cur2 == nil || cur2.gen < p.gen {
+		slot2.CompareAndSwap(cur2, p)
 	}
 }
 
@@ -264,11 +287,11 @@ type zeroer interface{ IsZero() bool }
 
 var zeroerType = reflect.TypeFor[zeroer]()
 
-// isZeroValue applies omitempty to one of this field's values: isZero with
-// the struct case answered from the plan, so neither outcome goes through
-// reflect.Value.Interface. An addressable struct becomes an interface through
-// its address, without a copy, and a type known to lack IsZero skips the
-// conversion altogether.
+// isZeroValue applies omitempty to one of this field's values. It is isZero
+// with the struct case answered from the plan, which avoids
+// reflect.Value.Interface on a struct. An addressable struct becomes an
+// interface through its address, without a copy, and a type known to lack
+// IsZero skips the conversion altogether.
 func (f *encField) isZeroValue(v reflect.Value) bool {
 	if v.Kind() != reflect.Struct || !v.CanInterface() {
 		return isZero(v)
@@ -319,7 +342,47 @@ func isZero(v reflect.Value) bool {
 	return v.IsZero()
 }
 
-func (e *Encoder) encode(v reflect.Value, dst map[string][]string) error {
+// cycleError is what Encode panics with to end at a pointer cycle. The loop
+// over fields would collect a returned error and go on.
+type cycleError struct {
+	via reflect.Type // the type of the pointer
+}
+
+func (e *cycleError) Error() string {
+	return "schema: encountered a cycle via " + e.via.String()
+}
+
+// startDetectingCyclesAfter is how many struct pointers deep encode goes
+// before it looks for a cycle, as in encoding/json.
+const startDetectingCyclesAfter = 1000
+
+// encodeState tracks the struct pointers encode is inside of.
+type encodeState struct {
+	seen  map[seenPtr]struct{}
+	depth int
+}
+
+// seenPtr tells a struct from its first field, which has the same address.
+type seenPtr struct {
+	p unsafe.Pointer
+	t reflect.Type
+}
+
+// enter records ptr, a struct pointer followed past the depth where encode
+// starts to look for cycles. It returns the key to delete on leaving it.
+func (st *encodeState) enter(ptr reflect.Value) seenPtr {
+	key := seenPtr{ptr.UnsafePointer(), ptr.Type()}
+	if _, ok := st.seen[key]; ok {
+		panic(&cycleError{via: ptr.Type()})
+	}
+	if st.seen == nil {
+		st.seen = map[seenPtr]struct{}{}
+	}
+	st.seen[key] = struct{}{}
+	return key
+}
+
+func (e *Encoder) encode(v reflect.Value, dst map[string][]string, st *encodeState) error {
 	if v.Kind() == reflect.Pointer {
 		v = v.Elem()
 	}
@@ -369,8 +432,18 @@ func (e *Encoder) encode(v reflect.Value, dst map[string][]string) error {
 		fieldValue := v.Field(f.idx)
 
 		// Encode struct pointer types if the field is a valid pointer and a struct.
-		if f.recurseStructPtr && !fieldValue.IsNil() {
-			if err := e.encode(fieldValue.Elem(), dst); err != nil {
+		// A value read through an unexported field, at any level above, panics when
+		// the struct's own encoder calls Interface on it, so it is recursed into.
+		if f.recurseStructPtr && !fieldValue.IsNil() && (f.enc == nil || !fieldValue.CanInterface()) {
+			var entered seenPtr // the field can change while encode is below it
+			if st.depth++; st.depth > startDetectingCyclesAfter {
+				entered = st.enter(fieldValue)
+			}
+			err := e.encode(fieldValue.Elem(), dst, st)
+			if st.depth--; st.depth >= startDetectingCyclesAfter {
+				delete(st.seen, entered)
+			}
+			if err != nil {
 				errs = setError(errs, fieldValue.Elem().Type().String(), err)
 			}
 			continue
@@ -395,7 +468,7 @@ func (e *Encoder) encode(v reflect.Value, dst map[string][]string) error {
 		}
 
 		if f.isStruct {
-			if err := e.encode(fieldValue, dst); err != nil {
+			if err := e.encode(fieldValue, dst, st); err != nil {
 				errs = setError(errs, fieldValue.Type().String(), err)
 			}
 			continue
@@ -406,7 +479,7 @@ func (e *Encoder) encode(v reflect.Value, dst map[string][]string) error {
 		// itself unencodable and not a pointer (e.g. []Struct), cannot be
 		// encoded — historically this errored unconditionally.
 		if fieldValue.Kind() != reflect.Slice || (f.elemEnc == nil && !f.elemPtrNil) {
-			errs = setError(errs, fieldValue.Type().String(), fmt.Errorf("schema: encoder not found for %v", fieldValue))
+			errs = setError(errs, fieldValue.Type().String(), errNoEncoder(fieldValue))
 			continue
 		}
 
@@ -427,7 +500,7 @@ func (e *Encoder) encode(v reflect.Value, dst map[string][]string) error {
 					values[j] = "null"
 					continue
 				}
-				errs = setError(errs, fieldValue.Type().String(), fmt.Errorf("schema: encoder not found for %v", fieldValue))
+				errs = setError(errs, fieldValue.Type().String(), errNoEncoder(fieldValue))
 				bad = true
 				break
 			}
@@ -448,8 +521,20 @@ func (e *Encoder) encode(v reflect.Value, dst map[string][]string) error {
 	return nil
 }
 
-// setError lazily allocates m and stores err under key, overwriting any
-// previous entry (matching the historical encoder error semantics).
+// errNoEncoder is the error for a field that no encoder takes. It names a value
+// that holds others by its type. Formatting such a value would walk everything
+// it holds, and for a map or slice that holds itself that never ends until the
+// stack runs out.
+func errNoEncoder(v reflect.Value) error {
+	switch v.Kind() {
+	case reflect.Map, reflect.Slice, reflect.Array, reflect.Struct, reflect.Interface, reflect.Pointer:
+		return fmt.Errorf("schema: encoder not found for %v", v.Type())
+	}
+	return fmt.Errorf("schema: encoder not found for %v", v)
+}
+
+// setError stores err under key, allocating m if it is nil. It overwrites any
+// previous entry, as the encoder has always done.
 func setError(m MultiError, key string, err error) MultiError {
 	if m == nil {
 		m = make(MultiError)
@@ -463,10 +548,10 @@ func (e *Encoder) hasCustomEncoder(t reflect.Type) bool {
 	return exists
 }
 
-// scratchSafeEncoder reports whether typeEncoder(t, reg)'s output strings are
-// always allocated by this package's own formatters: string fields return the
-// caller's string and custom encoders may return anything — either could be a
-// small substring aliasing a large buffer, so neither may enter the scratch.
+// scratchSafeEncoder reports whether the strings typeEncoder(t, reg) outputs
+// are always allocated by this package's own formatters. String fields return
+// the caller's string, and custom encoders may return anything. Either could be
+// a small substring aliasing a large buffer, so neither may enter the scratch.
 func scratchSafeEncoder(t reflect.Type, reg map[reflect.Type]encoderFunc) bool {
 	if _, ok := reg[t]; ok {
 		return false

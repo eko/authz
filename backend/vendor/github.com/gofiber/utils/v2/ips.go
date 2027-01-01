@@ -44,18 +44,21 @@ func IsIPv6(s string) bool {
 		// leading zeros hold the value below 0xFFFF however many of them
 		// there are, so a value-only bound lets an over-long field through.
 		// Four digits cannot exceed 0xFFFF, so no value check is needed.
-		ci := 0
-		for ; ci < len(s); ci++ {
-			c := s[ci]
-			if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
-				break
-			}
+		//
+		// The first digit is told by its ranges, without a load from memory: it alone settles
+		// the shortest addresses, such as "::1", and most of what is no address. The digits
+		// behind it take one lookup each, where three range tests told them.
+		if len(s) == 0 {
+			return false
+		}
+		if c := s[0]; (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+		ci := 1
+		for ; ci < len(s) && unhexTable[s[ci]] != 0xFF; ci++ {
 			if ci == hexFieldMaxLen {
 				return false
 			}
-		}
-		if ci == 0 {
-			return false
 		}
 
 		if ci < len(s) && s[ci] == '.' {
